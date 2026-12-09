@@ -1,14 +1,30 @@
+import base64
 import json
 import threading
 
 import base58
 import pytest
 
-from near import _core, transfer
+from near import (
+    ExternalCall,
+    MlDsa65KeyPair,
+    UniversalStateInit,
+    _core,
+    derive_universal_account_id,
+    transfer,
+    universal_state_init,
+)
 from near.errors import ContractPanicError, RpcError, SignerRequiredError
 from near.keys import KeyPairSigner, generate_key
-from near.units import Amount
-from near.wire import NonceMode, Transaction, TransactionNonce, TransactionV1
+from near.wire import (
+    Action,
+    DeterministicAccountStateInit,
+    GlobalContractIdentifier,
+    NonceMode,
+    Transaction,
+    TransactionNonce,
+    TransactionV1,
+)
 
 
 @pytest.fixture
@@ -159,11 +175,52 @@ class TestQueryParams:
         assert params["method_name"] == "get"
         assert params["args_base64"] == "e30="
         assert params["finality"] == "optimistic"
+        assert "state_init" not in params
 
-    def test_access_key_params_always_final(self):
+    def test_view_params_with_deterministic_and_universal_state_init(self):
+        det_by_acct = DeterministicAccountStateInit(
+            code=GlobalContractIdentifier.AccountId(account_id="pub.near"),
+            data={b"k": b"v"},
+        )
+        p_acct = _core.view_params("0s...", "get", "e30=", None, det_by_acct)
+        assert p_acct["state_init"] == {
+            "deterministic": {
+                "code": {"account_id": "pub.near"},
+                "data": {
+                    base64.b64encode(b"k").decode(): base64.b64encode(b"v").decode(),
+                },
+            }
+        }
+
+        digest = bytes(range(32))
+        det_by_hash = DeterministicAccountStateInit(
+            code=GlobalContractIdentifier.CodeHash(code_hash=digest),
+        )
+        p_hash = _core.view_params("0s...", "get", "e30=", None, det_by_hash)
+        assert p_hash["state_init"] == {
+            "deterministic": {
+                "code": {"hash": base58.b58encode(digest).decode()},
+                "data": {},
+            }
+        }
+
+        usi = UniversalStateInit(access_keys=[generate_key().public_key])
+        p_usi = _core.view_params("0u...", "get", "e30=", None, usi)
+        assert p_usi["state_init"] == {"universal": base64.b64encode(usi.to_borsh()).decode()}
+
+        raw = usi.to_borsh()
+        p_raw = _core.view_params("0u...", "get", "e30=", None, raw)
+        assert p_raw["state_init"] == p_usi["state_init"]
+
+        with pytest.raises(TypeError, match="state_init"):
+            _core.encode_view_state_init("bad")  # type: ignore[arg-type]
+
+    def test_access_key_params_defaults_optimistic(self):
         params = _core.access_key_params("a.near", "ed25519:abc")
         assert params["request_type"] == "view_access_key"
-        assert params["finality"] == "final"
+        assert params["finality"] == "optimistic"
+        assert _core.access_key_params("a.near", "ed25519:abc", "final")["finality"] == "final"
+        assert _core.access_key_params("a.near", "ed25519:abc", 42)["block_id"] == 42
 
     def test_access_key_list_params(self):
         params = _core.access_key_list_params("a.near", block=7)
@@ -206,11 +263,6 @@ class TestDefaultAccountId:
 
 
 class TestResponseHelpers:
-    def test_balance_from_account(self):
-        balance = _core.balance_from_account({"amount": str(10**24)})
-        assert isinstance(balance, Amount)
-        assert balance == Amount("1 NEAR")
-
     def test_block_hash_of(self):
         assert _core.block_hash_of({"header": {"hash": "abc123"}}) == "abc123"
 
@@ -391,3 +443,49 @@ class TestBuildTransaction:
         assert isinstance(tx, TransactionV1)
         assert tx.nonce == TransactionNonce.GasKeyNonce(nonce=9, nonce_index=0)
         assert isinstance(tx.nonce_mode, NonceMode.Strict)
+
+
+class TestNonceValidationAndBootstrapHelpers:
+    @pytest.mark.parametrize("value", [None, 0, 1, (1 << 64) - 1])
+    def test_validate_nonce_accepts(self, value):
+        assert _core.validate_nonce(value) == value
+
+    @pytest.mark.parametrize("value", [-1, 1 << 64])
+    def test_validate_nonce_range(self, value):
+        with pytest.raises(ValueError, match="nonce"):
+            _core.validate_nonce(value)
+
+    @pytest.mark.parametrize("value", [True, False, "1", 1.5])
+    def test_validate_nonce_type(self, value):
+        with pytest.raises(TypeError, match="nonce must be an int"):
+            _core.validate_nonce(value)
+
+    def test_is_universal_bootstrap_matches_ed25519_and_mldsa65(self):
+        for kp in (generate_key(), MlDsa65KeyPair(bytes([3] * 32))):
+            ua_id = derive_universal_account_id(kp)
+            signer = KeyPairSigner(ua_id, kp)
+            action = universal_state_init(access_keys=[kp])
+            assert _core.is_universal_bootstrap(signer, ua_id, [action]) is True
+            # Different receiver does not qualify.
+            assert _core.is_universal_bootstrap(signer, "bob.near", [action]) is False
+            # Non-matching action does not qualify.
+            assert _core.is_universal_bootstrap(signer, ua_id, [transfer("1 yocto")]) is False
+            # State init for a different key does not qualify.
+            other_action = universal_state_init(access_keys=[generate_key()])
+            assert _core.is_universal_bootstrap(signer, ua_id, [other_action]) is False
+            # Malformed state_init bytes do not crash.
+            bad_action = Action.UniversalStateInit(state_init=b"\xff", deposit=0)
+            assert _core.is_universal_bootstrap(signer, ua_id, [bad_action]) is False
+
+    def test_encode_external_call_base64(self):
+        call = ExternalCall("ab", b"\x07")
+        b64_str = call.to_base64()
+        assert _core.encode_external_call_base64(call) == b64_str
+        assert _core.encode_external_call_base64(call.to_bytes()) == b64_str
+        assert _core.encode_external_call_base64(b64_str) == b64_str
+        with pytest.raises(ValueError, match="empty"):
+            _core.encode_external_call_base64("")
+        with pytest.raises(ValueError, match="base64"):
+            _core.encode_external_call_base64("!!!bad!!!")
+        with pytest.raises(TypeError, match="ExternalCall"):
+            _core.encode_external_call_base64(123)  # type: ignore[arg-type]

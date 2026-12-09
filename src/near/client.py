@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64 as b64
+import copy
 import threading
 from collections.abc import Sequence
 from contextlib import nullcontext
@@ -16,6 +17,8 @@ from .errors import (
     ContractNotFoundError,
     InvalidNonceError,
     RpcError,
+    TransactionExpiredError,
+    UninitializedAccountError,
 )
 from .keys import PublicKey, Signer
 from .models import AccessKeyView, AccountView, ContractCode, KeyInfo, TransactionResult
@@ -35,7 +38,10 @@ from .wire import (
     Action,
     AnyAction,
     DelegateAction,
+    DeterministicAccountStateInit,
+    ExternalCall,
     NonDelegateAction,
+    UniversalStateInit,
     sign_transaction,
     to_wire_public_key,
 )
@@ -77,6 +83,7 @@ class Near:
             credentials_dir=credentials_dir,
         )
         self._transport = RpcTransport(self.rpc_url, timeout=timeout, retries=retries)
+        self._owns_transport = True
         self._nonces = _core.NonceCache()
         self._strict_locks: dict[str, threading.Lock] = {}
         self._ft_meta: dict[str, FTMetadata] = {}
@@ -102,8 +109,9 @@ class Near:
         clone = object.__new__(Near)
         clone.__dict__.update(self.__dict__)
         clone.signer = signer
-        clone._nonces = _core.NonceCache()  # noqa: SLF001
-        clone._strict_locks = {}  # noqa: SLF001
+        clone._owns_transport = False
+        clone._nonces = _core.NonceCache()
+        clone._strict_locks = {}
         return clone
 
     # ------------------------------------------------------------------
@@ -117,13 +125,14 @@ class Near:
         args: dict[str, Any] | Sequence[Any] | bytes | None = None,
         *,
         block: int | str | None = None,
+        state_init: DeterministicAccountStateInit | UniversalStateInit | bytes | None = None,
     ) -> Any:
         """Call a read-only contract method. Free; returns the JSON-decoded result."""
         from .actions import encode_args
 
         args_b64 = b64.b64encode(encode_args(args)).decode()
         result = self._transport.call(
-            "query", _core.view_params(contract_id, method, args_b64, block)
+            "query", _core.view_params(contract_id, method, args_b64, block, state_init)
         )
         return _core.decode_view_result(result, contract_id, method)
 
@@ -150,9 +159,11 @@ class Near:
         result = self._transport.call("query", _core.access_key_list_params(target))
         return [KeyInfo.model_validate(entry) for entry in result.get("keys", [])]
 
-    def access_key(self, account_id: str, public_key: str | PublicKey) -> AccessKeyView:
+    def access_key(
+        self, account_id: str, public_key: str | PublicKey, *, block: int | str | None = None
+    ) -> AccessKeyView:
         """One access key's nonce and permission."""
-        result = self._fetch_access_key(account_id, str(public_key))
+        result = self._fetch_access_key(account_id, str(public_key), block)
         return AccessKeyView.model_validate(result)
 
     def gas_key_nonces(
@@ -267,6 +278,7 @@ class Near:
         signer: Signer | None = None,
         gas_key_index: int | None = None,
         strict_nonce: bool = False,
+        nonce: int | None = None,
     ) -> TransactionResult:
         """Sign and send a (possibly multi-action) transaction atomically.
 
@@ -275,10 +287,19 @@ class Near:
         the nonce be exactly the current one plus one instead of merely
         larger — concurrent strict sends on one key (or lane) therefore run
         one at a time, where monotonic sends overlap freely. Either selects
-        the V1 wire format — the default stays the classic V0 bytes.
+        the V1 wire format — the default stays the classic V0 bytes. Pass
+        ``nonce`` to supply an exact nonce directly, bypassing the client's
+        nonce cache and nonce-collision retries.
         """
         active = _core.require_signer(signer or self.signer)
         lane = _core.validate_gas_key_index(gas_key_index)
+        explicit_nonce = _core.validate_nonce(nonce)
+        action_list = list(actions)
+        can_bootstrap = (
+            explicit_nonce is None
+            and lane is None
+            and _core.is_universal_bootstrap(active, receiver_id, action_list)
+        )
         key = _core.NonceCache.key(active, lane)
         last_error: Exception | None = None
         strict_base: int | None = None  # the node-reported nonce after a strict-mode miss
@@ -287,27 +308,28 @@ class Near:
         # same nonce and collide, so they take turns: the key's lock is held from the
         # fetch through the send and any nonce retry. Monotonic sends stay lock-free
         # (the cache reserves a distinct nonce for each).
-        guard = self._strict_lock(key) if strict_nonce else nullcontext()
+        guard = self._strict_lock(key) if strict_nonce and explicit_nonce is None else nullcontext()
         with guard:
             for attempt in range(3):
-                if strict_nonce:
-                    # Strict wants exactly current + 1, so the monotonic cache (which
-                    # may run ahead of the chain) is bypassed for the freshest view.
-                    if strict_base is None:
-                        strict_base = self._fetch_nonce(active, lane, "optimistic")
-                    nonce = strict_base + 1
+                if explicit_nonce is not None:
+                    tx_nonce, used_bootstrap = explicit_nonce, False
                 else:
-                    on_chain_nonce = None
-                    if attempt or not self._nonces.has(key):
-                        on_chain_nonce = self._fetch_nonce(active, lane, "final")
-                    nonce = self._nonces.reserve(key, on_chain_nonce)
+                    tx_nonce, used_bootstrap = self._resolve_tx_nonce(
+                        active,
+                        lane,
+                        key,
+                        attempt,
+                        strict_nonce=strict_nonce,
+                        strict_base=strict_base,
+                        can_bootstrap=can_bootstrap,
+                    )
                 block = self._transport.call("block", {"finality": "final"})
                 block_hash = _core.block_hash_of(block)
                 tx = _core.build_transaction(
                     active,
                     receiver_id,
-                    list(actions),
-                    nonce,
+                    action_list,
+                    tx_nonce,
                     block_hash,
                     gas_key_index=lane,
                     strict_nonce=strict_nonce,
@@ -322,19 +344,48 @@ class Near:
                         },
                     )
                 except InvalidNonceError as exc:
+                    if explicit_nonce is not None:
+                        raise
                     last_error = exc
-                    if exc.ak_nonce is not None:
-                        self._nonces.sync_to(key, exc.ak_nonce)
-                    # Strict mode resumes from the node-reported nonce, or re-fetches
-                    # when the node gave none — resending the same nonce cannot help.
-                    strict_base = exc.ak_nonce
+                    if used_bootstrap:
+                        # Do not poison the cache: retry re-reads bootstrap_nonce or
+                        # switches to the access key if initialized meanwhile.
+                        strict_base = None
+                    else:
+                        if exc.ak_nonce is not None:
+                            self._nonces.sync_to(key, exc.ak_nonce)
+                        # Strict mode resumes from the node-reported nonce, or re-fetches
+                        # when the node gave none — resending the same nonce cannot help.
+                        strict_base = exc.ak_nonce
                     continue
-                self._nonces.sync_to(key, nonce)
+                except TransactionExpiredError as exc:
+                    last_error = exc
+                    continue
+                if explicit_nonce is None:
+                    self._nonces.sync_to(key, tx_nonce)
                 if wait_until != "NONE":
                     raise_for_execution_failure(result)
                 return TransactionResult.model_validate(result)
 
         raise last_error  # type: ignore[misc]
+
+    def send_external_call(
+        self,
+        call: ExternalCall | bytes | str,
+        *,
+        wait_until: str = _core.DEFAULT_WAIT,
+    ) -> TransactionResult:
+        """Submit an unsigned NEP-667 external contract call (no signer required)."""
+        result = self._transport.call(
+            "send_tx",
+            {
+                "external_call_base64": _core.encode_external_call_base64(call),
+                "wait_until": wait_until,
+            },
+        )
+        if wait_until != "NONE":
+            raise_for_execution_failure(result)
+        return TransactionResult.model_validate(result)
 
     # ------------------------------------------------------------------
     # Tokens (NEP-141 fungible, NEP-171 non-fungible)
@@ -419,7 +470,7 @@ class Near:
         if contract_id not in self._nft_meta:
             result = self.view(contract_id, "nft_metadata")
             self._nft_meta[contract_id] = cast("dict[str, Any]", result)
-        return self._nft_meta[contract_id]
+        return copy.deepcopy(self._nft_meta[contract_id])
 
     def nft_token(self, contract_id: str, token_id: str) -> dict[str, Any] | None:
         """One token's on-chain record, or ``None`` if it does not exist."""
@@ -487,7 +538,7 @@ class Near:
         """Sign a NEP-366 delegate action for a relayer to submit (user side)."""
         active = _core.require_signer(signer or self.signer)
         if nonce is None:
-            nonce = self._fetch_nonce(active, None, "final") + 1
+            nonce = self._fetch_nonce(active, None, "optimistic") + 1
         if max_block_height is None:
             max_block_height = self._final_height() + ttl_blocks
         delegate = DelegateAction(
@@ -518,7 +569,8 @@ class Near:
     # ------------------------------------------------------------------
 
     def close(self) -> None:
-        self._transport.close()
+        if self._owns_transport:
+            self._transport.close()
 
     def __enter__(self) -> Self:
         return self
@@ -532,12 +584,49 @@ class Near:
 
     # ------------------------------------------------------------------
 
+    def _resolve_tx_nonce(
+        self,
+        signer: Signer,
+        lane: int | None,
+        key: str,
+        attempt: int,
+        *,
+        strict_nonce: bool,
+        strict_base: int | None,
+        can_bootstrap: bool,
+    ) -> tuple[int, bool]:
+        """Resolve ``(tx_nonce, used_bootstrap)`` for one send attempt."""
+        if strict_nonce:
+            if strict_base is not None:
+                return strict_base + 1, False
+            try:
+                return self._fetch_nonce(signer, lane, "optimistic") + 1, False
+            except (UninitializedAccountError, AccessKeyNotFoundError):
+                if can_bootstrap and (boot := self._bootstrap_nonce(signer)) is not None:
+                    return boot, True
+                raise
+        if not attempt and self._nonces.has(key):
+            return self._nonces.reserve(key, None), False
+        try:
+            on_chain = self._fetch_nonce(signer, lane, "optimistic")
+        except (UninitializedAccountError, AccessKeyNotFoundError):
+            if can_bootstrap and (boot := self._bootstrap_nonce(signer)) is not None:
+                return boot, True
+            raise
+        return self._nonces.reserve(key, on_chain), False
+
+    def _bootstrap_nonce(self, signer: Signer) -> int | None:
+        acct = self.account(signer.account_id)
+        if acct.state == "uninitialized" and acct.bootstrap_nonce is not None:
+            return acct.bootstrap_nonce + 1
+        return None
+
     def _fetch_access_key(
-        self, account_id: str, public_key: str, finality: str = "final"
+        self, account_id: str, public_key: str, block: int | str | None = None
     ) -> dict[str, Any]:
         try:
             result = self._transport.call(
-                "query", _core.access_key_params(account_id, public_key, finality)
+                "query", _core.access_key_params(account_id, public_key, block)
             )
         except AccessKeyNotFoundError as exc:
             # A structured UNKNOWN_ACCESS_KEY names only the key; restore the account asked about.
@@ -561,12 +650,14 @@ class Near:
             raise AccessKeyNotFoundError(account_id, public_key, data=exc.data) from None
         return _core.nonces_from_result(result)
 
-    def _fetch_nonce(self, signer: Signer, gas_key_index: int | None, finality: str) -> int:
+    def _fetch_nonce(
+        self, signer: Signer, gas_key_index: int | None, block: int | str | None = None
+    ) -> int:
         """The signer key's current on-chain nonce (of one lane, for a gas key)."""
         account_id, public_key = signer.account_id, str(signer.public_key)
         if gas_key_index is None:
-            return int(self._fetch_access_key(account_id, public_key, finality)["nonce"])
-        nonces = self._fetch_gas_key_nonces(account_id, public_key, finality)
+            return int(self._fetch_access_key(account_id, public_key, block)["nonce"])
+        nonces = self._fetch_gas_key_nonces(account_id, public_key, block)
         return _core.lane_nonce(nonces, gas_key_index, account_id, public_key)
 
     def _strict_lock(self, key: str) -> threading.Lock:

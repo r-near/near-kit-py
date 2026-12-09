@@ -20,6 +20,7 @@ from near.errors import (
     InvalidNonceError,
     RpcError,
     TransactionExpiredError,
+    UninitializedAccountError,
 )
 from near.rpc import (
     AsyncRpcTransport,
@@ -155,7 +156,38 @@ class TestClassifyRpcError:
         assert err.code == "INVALID_TRANSACTION"
         assert err.retryable is False
 
-    def test_expired_transaction(self):
+    def test_not_enough_balance_for_deposit_and_zero_amounts(self):
+        error = _handler_error(
+            "INVALID_TRANSACTION",
+            data={
+                "TxExecutionError": {
+                    "InvalidTxError": {
+                        "NotEnoughBalanceForDeposit": {
+                            "signer_id": "empty.near",
+                            "balance": 0,
+                            "cost": 0,
+                        }
+                    }
+                }
+            },
+        )
+        err = classify_rpc_error(error)
+        assert isinstance(err, InsufficientBalanceError)
+        assert err.available == 0
+        assert err.required == 0
+        assert "0 NEAR" in str(err)
+        assert "?" not in str(err)
+
+    def test_expired_transaction_real_nearcore_string_shape(self):
+        error = _handler_error(
+            "INVALID_TRANSACTION",
+            data={"TxExecutionError": {"InvalidTxError": "Expired"}},
+        )
+        err = classify_rpc_error(error)
+        assert isinstance(err, TransactionExpiredError)
+        assert err.retryable is True
+
+    def test_expired_transaction_dict_shape_still_supported(self):
         error = _handler_error(
             "INVALID_TRANSACTION",
             data={"TxExecutionError": {"InvalidTxError": {"Expired": None}}},
@@ -163,6 +195,75 @@ class TestClassifyRpcError:
         err = classify_rpc_error(error)
         assert isinstance(err, TransactionExpiredError)
         assert err.retryable is True
+
+    def test_invalid_tx_contract_not_found(self):
+        error = _handler_error(
+            "INVALID_TRANSACTION",
+            data={
+                "TxExecutionError": {
+                    "InvalidTxError": {"ContractNotFound": {"contract_id": "missing.near"}}
+                }
+            },
+        )
+        err = classify_rpc_error(error)
+        assert isinstance(err, ContractNotFoundError)
+        assert err.identifier == "account missing.near"
+
+    @pytest.mark.parametrize(
+        ("variant", "payload", "expected_code"),
+        [
+            (
+                "ExternalCallChunkShareReached",
+                {"share": {"Compute": {"used": 100, "limit": 100}}},
+                "EXTERNAL_CALL_CHUNK_SHARE_REACHED",
+            ),
+            ("ShardCongested", {"shard_id": 0, "congestion_level": 1.0}, "SHARD_CONGESTED"),
+            ("ShardStuck", {"shard_id": 0, "missed_chunks": 5}, "SHARD_STUCK"),
+        ],
+    )
+    def test_retryable_invalid_tx_variants(self, variant, payload, expected_code):
+        error = _handler_error(
+            "INVALID_TRANSACTION",
+            data={"TxExecutionError": {"InvalidTxError": {variant: payload}}},
+        )
+        err = classify_rpc_error(error)
+        assert type(err) is RpcError
+        assert err.code == expected_code
+        assert err.retryable is True
+
+    @pytest.mark.parametrize(
+        ("validation", "needle"),
+        [
+            ("MalformedUniversalStateInit", "MalformedUniversalStateInit"),
+            (
+                {"TransferToUniversalAccountNotAllowed": {"account_id": "0uabc"}},
+                "TransferToUniversalAccountNotAllowed (account_id: 0uabc)",
+            ),
+            (
+                {"RemovedProtocolFeature": {"protocol_feature": "DelegateV2", "version": 87}},
+                "RemovedProtocolFeature (protocol_feature: DelegateV2, version: 87)",
+            ),
+            (
+                {
+                    "InvalidUniversalStateInitReceiver": {
+                        "receiver_id": "0ua",
+                        "derived_id": "0ub",
+                    }
+                },
+                "InvalidUniversalStateInitReceiver",
+            ),
+        ],
+    )
+    def test_actions_validation_error_surfaces_variant(self, validation, needle):
+        error = _handler_error(
+            "INVALID_TRANSACTION",
+            data={"TxExecutionError": {"InvalidTxError": {"ActionsValidation": validation}}},
+        )
+        err = classify_rpc_error(error)
+        assert type(err) is RpcError
+        assert err.code == "INVALID_TRANSACTION"
+        assert err.retryable is False
+        assert needle in str(err)
 
     def test_unrecognized_invalid_tx_falls_back_to_rpc_error(self):
         error = _handler_error(
@@ -258,6 +359,31 @@ class TestClassifyQueryNotFound:
         assert isinstance(err, ContractNotFoundError)
         assert err.identifier == "global contract hash 5FzD"
 
+    def test_uninitialized_account(self):
+        ua = "0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1g"
+        error = _handler_error("UNINITIALIZED_ACCOUNT", info={"requested_account_id": ua})
+        err = classify_rpc_error(error)
+        assert isinstance(err, UninitializedAccountError)
+        assert err.code == "UNINITIALIZED_ACCOUNT"
+        assert err.account_id == ua
+        assert err.retryable is False
+        assert err.data is error
+
+    @pytest.mark.parametrize(
+        ("cause", "detail"),
+        [
+            ("INVALID_STATE_INIT", "non-canonical universal state init"),
+            ("EXTERNAL_CALL_REFUSED", "contract refused call"),
+        ],
+    )
+    def test_state_init_and_external_call_query_errors_include_detail(self, cause, detail):
+        error = _handler_error(cause, info={"error": detail, "block_height": 42})
+        err = classify_rpc_error(error)
+        assert type(err) is RpcError
+        assert err.code == cause
+        assert err.retryable is False
+        assert detail in str(err)
+
     def test_no_global_contract_with_unexpected_identifier_shape(self):
         error = _handler_error("NO_GLOBAL_CONTRACT_CODE", info={"identifier": "weird"})
         err = classify_rpc_error(error)
@@ -349,6 +475,25 @@ class TestRaiseForExecutionFailure:
         with pytest.raises(ContractPanicError) as exc_info:
             raise_for_execution_failure(result)
         assert exc_info.value.panic == "LackBalanceForState (account_id: a.near, amount: 100)"
+
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            "DelegateActionExpired",
+            "DelegateActionInvalidSignature",
+            "MalformedUniversalStateInit",
+        ],
+    )
+    def test_action_error_string_kind_variants(self, variant):
+        # nearcore serializes unit ActionErrorKind variants as bare JSON strings.
+        failure = {"ActionError": {"index": 0, "kind": variant}}
+        result = _tx_result(
+            {"Failure": failure},
+            receipts=[{"id": "r6", "outcome": {"logs": [], "status": {"Failure": failure}}}],
+        )
+        with pytest.raises(ContractPanicError) as exc_info:
+            raise_for_execution_failure(result)
+        assert exc_info.value.panic == variant
 
     def test_action_error_summary_without_details(self):
         failure = {"ActionError": {"kind": {"DelegateActionExpired": {}}}}
@@ -442,14 +587,65 @@ class TestSyncTransportFailures:
         finally:
             transport.close()
 
-    def test_non_json_500_is_retried_then_raised(self, raw_server):
-        url, hits = raw_server(500)
+    @pytest.mark.parametrize("status", [408, 429, 500, 503])
+    def test_non_json_retryable_status_is_retried_then_raised(self, raw_server, status):
+        url, hits = raw_server(status, b"Too Many Requests")
         transport = RpcTransport(url, retries=1, retry_initial_delay=0.01)
         try:
             with pytest.raises(RpcError, match="Non-JSON response") as exc_info:
                 transport.call("block", {})
             assert exc_info.value.retryable is True
+            assert exc_info.value.method == "block"
             assert len(hits) == 2  # initial attempt + one retry
+        finally:
+            transport.close()
+
+    def test_http_429_json_without_error_key_raises_retryable(self, raw_server):
+        url, hits = raw_server(429, b'{"message": "Rate limit exceeded"}')
+        transport = RpcTransport(url, retries=1, retry_initial_delay=0.01)
+        try:
+            with pytest.raises(RpcError, match="HTTP 429") as exc_info:
+                transport.call("block", {})
+            assert exc_info.value.retryable is True
+            assert exc_info.value.method == "block"
+            assert len(hits) == 2
+        finally:
+            transport.close()
+
+    def test_http_400_json_without_error_key_not_retried(self, raw_server):
+        url, hits = raw_server(400, b'{"message": "Bad request"}')
+        transport = RpcTransport(url, retries=2, retry_initial_delay=0.01)
+        try:
+            with pytest.raises(RpcError, match="HTTP 400") as exc_info:
+                transport.call("query", {})
+            assert exc_info.value.retryable is False
+            assert exc_info.value.method == "query"
+            assert len(hits) == 1
+        finally:
+            transport.close()
+
+    @pytest.mark.parametrize("body", [b"null", b"[]", b'{"error": "rate limited"}'])
+    def test_malformed_json_or_non_dict_error_raises_rpc_error(self, raw_server, body):
+        url, hits = raw_server(500, body)
+        transport = RpcTransport(url, retries=1, retry_initial_delay=0.01)
+        try:
+            with pytest.raises(RpcError) as exc_info:
+                transport.call("block", {})
+            assert exc_info.value.retryable is True
+            assert exc_info.value.method == "block"
+            assert len(hits) == 2
+        finally:
+            transport.close()
+
+    def test_json_rpc_error_sets_method(self, raw_server):
+        body = b'{"jsonrpc":"2.0","id":"1","error":{"name":"REQUEST_VALIDATION_ERROR","message":"bad"}}'
+        url, _ = raw_server(200, body)
+        transport = RpcTransport(url, retries=0, retry_initial_delay=0.01)
+        try:
+            with pytest.raises(RpcError) as exc_info:
+                transport.call("block", {})
+            assert exc_info.value.method == "block"
+            assert exc_info.value.code == "REQUEST_VALIDATION_ERROR"
         finally:
             transport.close()
 
@@ -475,13 +671,27 @@ class TestAsyncTransportFailures:
         finally:
             await transport.aclose()
 
-    async def test_non_json_500_is_retried_then_raised(self, raw_server):
-        url, hits = raw_server(500)
+    @pytest.mark.parametrize("status", [408, 429, 500])
+    async def test_non_json_retryable_status_is_retried_then_raised(self, raw_server, status):
+        url, hits = raw_server(status, b"retry me")
         transport = AsyncRpcTransport(url, retries=1, retry_initial_delay=0.01)
         try:
             with pytest.raises(RpcError, match="Non-JSON response") as exc_info:
                 await transport.call("block", {})
             assert exc_info.value.retryable is True
+            assert exc_info.value.method == "block"
+            assert len(hits) == 2
+        finally:
+            await transport.aclose()
+
+    async def test_http_429_json_without_error_key_raises_retryable(self, raw_server):
+        url, hits = raw_server(429, b'{"message": "Rate limit exceeded"}')
+        transport = AsyncRpcTransport(url, retries=1, retry_initial_delay=0.01)
+        try:
+            with pytest.raises(RpcError, match="HTTP 429") as exc_info:
+                await transport.call("block", {})
+            assert exc_info.value.retryable is True
+            assert exc_info.value.method == "block"
             assert len(hits) == 2
         finally:
             await transport.aclose()

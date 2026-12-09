@@ -37,6 +37,21 @@ class TestAccountView:
         view = AccountView.model_validate({**PLAIN_ACCOUNT, "global_contract_hash": "5FzD"})
         assert view.global_contract_hash == "5FzD"
         assert view.global_contract_account_id is None
+        assert view.state is None
+        assert view.bootstrap_nonce is None
+        assert view.is_initialized is True
+
+    def test_uninitialized_universal_account(self):
+        view = AccountView.model_validate(
+            {**PLAIN_ACCOUNT, "state": "uninitialized", "bootstrap_nonce": 1000000}
+        )
+        assert view.state == "uninitialized"
+        assert view.bootstrap_nonce == 1000000
+        assert view.is_initialized is False
+
+    def test_explicit_initialized_state(self):
+        view = AccountView.model_validate({**PLAIN_ACCOUNT, "state": "initialized"})
+        assert view.is_initialized is True
 
 
 class TestAccessKeyView:
@@ -108,6 +123,12 @@ class TestAccessKeyView:
         assert not view.is_full_access
         assert view.gas_key_balance == Amount("2 NEAR")
 
+    def test_unknown_future_string_permission_accepted(self):
+        view = AccessKeyView.model_validate({"nonce": 3, "permission": "FuturePermission"})
+        assert view.permission == "FuturePermission"
+        assert not view.is_full_access
+        assert not view.is_gas_key
+
 
 class TestContractCode:
     def test_decodes_code_base64(self):
@@ -151,6 +172,19 @@ class TestTransactionResult:
         result = TransactionResult.model_validate({"status": {"SuccessValue": ""}})
         assert result.success_value == b""
         assert result.json_value() is None
+
+    def test_external_call_transaction_id_fallback(self):
+        result = TransactionResult.model_validate(
+            {
+                "transaction": {
+                    "kind": "external_call",
+                    "contract_id": "app.near",
+                    "transaction_id": "eccHash123",
+                },
+                "status": {"SuccessValue": ""},
+            }
+        )
+        assert result.transaction_hash == "eccHash123"
 
     def test_no_status(self):
         result = TransactionResult.model_validate({})

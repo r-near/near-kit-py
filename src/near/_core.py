@@ -2,28 +2,37 @@
 
 from __future__ import annotations
 
+import base64 as b64
+import binascii
 import json
 import os
 import threading
+from collections.abc import Sequence
 from typing import Any
 
 import base58
 
-from .errors import RpcError, SignerRequiredError
+from .errors import InvalidKeyError, RpcError, SignerRequiredError
 from .keys import KeyPairSigner, Signer, load_credentials, parse_key
 from .rpc import NETWORK_RPC_URLS
-from .units import Amount
+from .state_init import derive_universal_account_id
 from .wire import (
+    Action,
     AnyAction,
     AnyTransaction,
     AnyTransactionNonce,
+    DeterministicAccountStateInit,
+    ExternalCall,
     GlobalContractIdentifier,
     NonceMode,
     Transaction,
     TransactionNonce,
     TransactionV1,
+    UniversalStateInit,
+    decode_universal_state_init,
     to_global_contract_identifier,
     to_wire_public_key,
+    to_wire_public_key_handle,
 )
 
 DEFAULT_WAIT = "EXECUTED_OPTIMISTIC"
@@ -90,28 +99,58 @@ def _block_ref(block: int | str | None) -> dict[str, Any]:
     return {"block_id": block}  # block hash
 
 
-def view_params(
-    contract_id: str, method: str, args_b64: str, block: int | str | None
+def encode_view_state_init(
+    state_init: DeterministicAccountStateInit | UniversalStateInit | bytes,
 ) -> dict[str, Any]:
-    return {
+    """Encode a ``state_init`` override for ``call_function`` view calls (nearcore 2.15)."""
+    if isinstance(state_init, DeterministicAccountStateInit):
+        if isinstance(state_init.code, GlobalContractIdentifier.CodeHash):
+            code: dict[str, str] = {"hash": base58.b58encode(state_init.code.code_hash).decode()}
+        else:
+            code = {"account_id": state_init.code.account_id}
+        data = {b64.b64encode(k).decode(): b64.b64encode(v).decode() for k, v in state_init.data}
+        return {"deterministic": {"code": code, "data": data}}
+    if isinstance(state_init, UniversalStateInit):
+        return {"universal": b64.b64encode(state_init.to_borsh()).decode()}
+    if isinstance(state_init, (bytes, bytearray, memoryview)):
+        return {"universal": b64.b64encode(bytes(state_init)).decode()}
+    raise TypeError(
+        "state_init must be DeterministicAccountStateInit, UniversalStateInit, or bytes, "
+        f"got {type(state_init).__name__}"
+    )
+
+
+def view_params(
+    contract_id: str,
+    method: str,
+    args_b64: str,
+    block: int | str | None,
+    state_init: DeterministicAccountStateInit | UniversalStateInit | bytes | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
         "request_type": "call_function",
         "account_id": contract_id,
         "method_name": method,
         "args_base64": args_b64,
         **_block_ref(block),
     }
+    if state_init is not None:
+        params["state_init"] = encode_view_state_init(state_init)
+    return params
 
 
 def account_params(account_id: str, block: int | str | None = None) -> dict[str, Any]:
     return {"request_type": "view_account", "account_id": account_id, **_block_ref(block)}
 
 
-def access_key_params(account_id: str, public_key: str, finality: str = "final") -> dict[str, Any]:
+def access_key_params(
+    account_id: str, public_key: str, block: int | str | None = None
+) -> dict[str, Any]:
     return {
         "request_type": "view_access_key",
         "account_id": account_id,
         "public_key": public_key,
-        "finality": finality,
+        **_block_ref(block),
     }
 
 
@@ -201,6 +240,61 @@ def validate_gas_key_index(gas_key_index: int | None) -> int | None:
     return gas_key_index
 
 
+def validate_nonce(nonce: int | None) -> int | None:
+    """Validate an explicit transaction nonce (must be a u64)."""
+    if nonce is None:
+        return None
+    if isinstance(nonce, bool) or not isinstance(nonce, int):
+        raise TypeError(f"nonce must be an int, got {type(nonce).__name__}")
+    if not 0 <= nonce < (1 << 64):
+        raise ValueError(f"nonce must be in 0..=2^64-1, got {nonce}")
+    return nonce
+
+
+def is_universal_bootstrap(signer: Signer, receiver_id: str, actions: Sequence[AnyAction]) -> bool:
+    """Whether ``actions`` can self-bootstrap an uninitialized ``0u`` account.
+
+    Matches nearcore's ``Transaction::state_init_bootstrap``: ``signer_id == receiver_id``
+    and a top-level ``Action.UniversalStateInit`` derives to ``signer_id`` with the
+    signer's public key handle listed in its ``access_keys``.
+    """
+    if signer.account_id != receiver_id:
+        return False
+    try:
+        signer_handle = to_wire_public_key_handle(signer.public_key)
+    except (InvalidKeyError, TypeError):
+        return False
+    for action in actions:
+        if not isinstance(action, Action.UniversalStateInit):
+            continue
+        if derive_universal_account_id(action.state_init) != signer.account_id:
+            continue
+        try:
+            decoded = decode_universal_state_init(action.state_init, strict=False)
+        except ValueError:
+            continue
+        if signer_handle in decoded.access_keys:
+            return True
+    return False
+
+
+def encode_external_call_base64(call: ExternalCall | bytes | str) -> str:
+    """Encode an :class:`~near.wire.ExternalCall`, raw bytes, or base64 string for ``send_tx``."""
+    if isinstance(call, ExternalCall):
+        return call.to_base64()
+    if isinstance(call, (bytes, bytearray, memoryview)):
+        return b64.b64encode(bytes(call)).decode()
+    if isinstance(call, str):
+        if not call:
+            raise ValueError("external_call_base64 cannot be empty")
+        try:
+            b64.b64decode(call, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("external call string must be valid base64") from exc
+        return call
+    raise TypeError(f"call must be ExternalCall, bytes, or str, got {type(call).__name__}")
+
+
 def transaction_nonce(nonce: int, gas_key_index: int | None) -> AnyTransactionNonce:
     """A V1 nonce: a gas-key lane nonce when an index is given, a plain nonce otherwise."""
     if gas_key_index is None:
@@ -249,10 +343,6 @@ def default_account_id(signer: Signer | None, account_id: str | None) -> str:
     if signer is not None:
         return signer.account_id
     raise ValueError("account_id is required when the client has no signer")
-
-
-def balance_from_account(result: dict[str, Any]) -> Amount:
-    return Amount.yocto(int(result["amount"]))
 
 
 def block_hash_of(block_result: dict[str, Any]) -> str:

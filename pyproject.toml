@@ -130,6 +130,7 @@ testpaths = ["tests"]
 # warnings that would drown out real measurement regressions).
 addopts = "--cov --cov-report=term-missing -p no:near"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: tests requiring a running NEAR sandbox at localhost:3030 (override with NEAR_SANDBOX_URL)",
 ]

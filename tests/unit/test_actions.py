@@ -1,6 +1,6 @@
 import pytest
 
-from near import Amount, UnitParseError, generate_key
+from near import Amount, MlDsa65KeyPair, UnitParseError, UniversalStateInit, generate_key
 from near.actions import (
     add_gas_key,
     deterministic_state_init,
@@ -8,9 +8,11 @@ from near.actions import (
     function_call,
     publish_contract,
     transfer_to_gas_key,
+    universal_state_init,
     use_global_contract,
     withdraw_from_gas_key,
 )
+from near.state_init import decode_universal_state_init
 from near.wire import AccessKeyPermission, GlobalContractDeployMode, GlobalContractIdentifier
 
 
@@ -33,6 +35,10 @@ class TestEncodeArgs:
         assert action.args == b"\xde\xad"
         assert action.gas == 10 * 10**12
         assert action.deposit == 1
+
+    def test_str_args_rejected(self):
+        with pytest.raises(TypeError, match="cannot be a str"):
+            encode_args('{"a": 1}')  # type: ignore[arg-type]
 
 
 class TestAddGasKey:
@@ -129,3 +135,44 @@ class TestDeterministicStateInit:
     def test_requires_exactly_one_reference(self):
         with pytest.raises(ValueError, match="exactly one"):
             deterministic_state_init(deposit="1 NEAR")
+
+
+class TestUniversalStateInitAction:
+    def test_key_only_defaults_to_zero_deposit(self):
+        ed = generate_key()
+        pq = MlDsa65KeyPair(bytes([3] * 32))
+        action = universal_state_init(access_keys=[pq, ed])
+        assert action.deposit == 0
+        decoded = decode_universal_state_init(action.state_init)
+        assert decoded.code is None
+        assert decoded.data == []
+        assert len(decoded.access_keys) == 2
+
+    def test_contract_with_data_and_deposit(self):
+        action = universal_state_init(
+            account_id="publisher.near",
+            data={b"b": b"2", b"a": b"1"},
+            deposit="0.5 NEAR",
+        )
+        assert action.deposit == 5 * 10**23
+        decoded = decode_universal_state_init(action.state_init)
+        assert isinstance(decoded.code, GlobalContractIdentifier.AccountId)
+        assert decoded.code.account_id == "publisher.near"
+        assert decoded.data == [(b"a", b"1"), (b"b", b"2")]
+
+    def test_prebuilt_state_init_and_raw_bytes(self):
+        usi = UniversalStateInit(code=GlobalContractIdentifier.CodeHash(code_hash=bytes(32)))
+        assert universal_state_init(state_init=usi).state_init == usi.to_borsh()
+        raw = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        assert universal_state_init(state_init=raw).state_init == raw
+
+    def test_state_init_mutually_exclusive_with_fields(self):
+        usi = UniversalStateInit()
+        with pytest.raises(ValueError, match="not both"):
+            universal_state_init(state_init=usi, account_id="p.near")
+        with pytest.raises(ValueError, match="not both"):
+            universal_state_init(state_init=usi, access_keys=[generate_key().public_key])
+
+    def test_bare_deposit_rejected(self):
+        with pytest.raises(UnitParseError):
+            universal_state_init(deposit=1)  # type: ignore[arg-type]

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -40,13 +40,21 @@ class AccountView(_Model):
     # Which global contract the account runs, if any (nearcore omits both otherwise).
     global_contract_hash: str | None = None
     global_contract_account_id: str | None = None
+    # nearcore 2.15 universal account lifecycle (omitted on initialized accounts).
+    state: str | None = None
+    bootstrap_nonce: int | None = None
+
+    @property
+    def is_initialized(self) -> bool:
+        """Whether the account is initialized (``False`` for uninitialized ``0u`` accounts)."""
+        return self.state != "uninitialized"
 
 
 class AccessKeyView(_Model):
     """An access key's nonce and permission."""
 
     nonce: int
-    permission: Literal["FullAccess"] | dict[str, Any]
+    permission: str | dict[str, Any]
 
     @property
     def is_full_access(self) -> bool:
@@ -124,7 +132,9 @@ class TransactionResult(_Model):
 
     @property
     def transaction_hash(self) -> str | None:
-        return (self.transaction or {}).get("hash")
+        tx = self.transaction or {}
+        tx_hash = tx.get("hash") or tx.get("transaction_id")
+        return str(tx_hash) if tx_hash is not None else None
 
     @property
     def success_value(self) -> bytes | None:

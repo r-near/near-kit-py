@@ -73,8 +73,17 @@ class TestReachable:
         monkeypatch.setattr(httpx, "get", lambda url, timeout: response)
 
     def test_near_status_json_is_reachable(self, monkeypatch):
-        self._respond(monkeypatch, 200, lambda: {"chain_id": "sandbox", "sync_info": {}})
+        seen_urls: list[str] = []
+        response = SimpleNamespace(status_code=200, json=lambda: {"chain_id": "sandbox"})
+
+        def fake_get(url, timeout):
+            seen_urls.append(url)
+            return response
+
+        monkeypatch.setattr(httpx, "get", fake_get)
         assert plugin._reachable("http://x") is True
+        assert plugin._reachable("http://x/") is True
+        assert seen_urls == ["http://x/status", "http://x/status"]
 
     def test_non_json_200_is_not_a_sandbox(self, monkeypatch):
         def not_json():

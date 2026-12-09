@@ -24,6 +24,7 @@ from .errors import (
     NearError,
     RpcError,
     TransactionExpiredError,
+    UninitializedAccountError,
 )
 from .units import Amount
 
@@ -46,31 +47,59 @@ _RETRYABLE_STATUS = frozenset({408, 429, 503})
 _RETRYABLE_CAUSES = frozenset(
     {"TIMEOUT_ERROR", "NO_SYNCED_BLOCKS", "NOT_SYNCED_YET", "INTERNAL_ERROR"}
 )
+_RETRYABLE_INVALID_TX: tuple[tuple[str, str, str], ...] = (
+    (
+        "ExternalCallChunkShareReached",
+        "EXTERNAL_CALL_CHUNK_SHARE_REACHED",
+        "External call chunk share reached",
+    ),
+    ("ShardCongested", "SHARD_CONGESTED", "Shard congested"),
+    ("ShardStuck", "SHARD_STUCK", "Shard stuck"),
+)
 
 _request_ids = itertools.count(1)
 
 
+def _is_retryable_status(status_code: int) -> bool:
+    return status_code in _RETRYABLE_STATUS or status_code >= 500
+
+
 def classify_rpc_error(error: dict[str, Any], status_code: int | None = None) -> NearError:
     """Convert a NEAR JSON-RPC error payload into a typed exception (returned, not raised)."""
-    cause = error.get("cause") or {}
-    cause_name = cause.get("name") or error.get("name") or "UNKNOWN"
-    info = cause.get("info") or {}
+    raw_cause = error.get("cause")
+    cause = raw_cause if isinstance(raw_cause, dict) else {}
+    cause_name = str(cause.get("name") or error.get("name") or "UNKNOWN")
+    raw_info = cause.get("info")
+    info = raw_info if isinstance(raw_info, dict) else {}
     message = error.get("message") or "RPC error"
     data = error.get("data")
 
-    if (not_found := _classify_query_error(cause_name, info, error)) is not None:
-        return not_found
+    if (query_err := _classify_query_error(cause_name, info, error)) is not None:
+        return query_err
 
     if cause_name == "INVALID_TRANSACTION" and isinstance(data, dict):
         tx_error = data.get("TxExecutionError") or data
         invalid_tx = tx_error.get("InvalidTxError") if isinstance(tx_error, dict) else None
+        if invalid_tx == "Expired":
+            return TransactionExpiredError(data=error)
         if isinstance(invalid_tx, dict) and (typed := _classify_invalid_tx(invalid_tx, error)):
             return typed
 
     retryable = cause_name in _RETRYABLE_CAUSES or (
-        status_code is not None and (status_code in _RETRYABLE_STATUS or status_code >= 500)
+        status_code is not None and _is_retryable_status(status_code)
     )
-    rpc_error = RpcError(f"RPC error [{cause_name}]: {message}", retryable=retryable, data=error)
+    detail = (
+        info.get("error")
+        if cause_name in ("INVALID_STATE_INIT", "EXTERNAL_CALL_REFUSED")
+        and info.get("error") is not None
+        else None
+    )
+    full_message = (
+        f"RPC error [{cause_name}]: {message}: {detail}"
+        if detail is not None
+        else f"RPC error [{cause_name}]: {message}"
+    )
+    rpc_error = RpcError(full_message, retryable=retryable, data=error)
     rpc_error.code = cause_name
     return rpc_error
 
@@ -78,9 +107,13 @@ def classify_rpc_error(error: dict[str, Any], status_code: int | None = None) ->
 def _classify_query_error(
     cause_name: str, info: dict[str, Any], error: dict[str, Any]
 ) -> NearError | None:
-    """The typed "does not exist" errors a ``query`` can return, or ``None``."""
+    """The typed query errors a ``query`` can return, or ``None``."""
     if cause_name == "UNKNOWN_ACCOUNT":
         return AccountNotFoundError(str(info.get("requested_account_id", "unknown")), data=error)
+    if cause_name == "UNINITIALIZED_ACCOUNT":
+        return UninitializedAccountError(
+            str(info.get("requested_account_id", "unknown")), data=error
+        )
     if cause_name == "INVALID_ACCOUNT":
         return InvalidAccountIdError(str(info.get("requested_account_id", "unknown")), data=error)
     if cause_name in ("UNKNOWN_ACCESS_KEY", "UNKNOWN_GAS_KEY"):
@@ -103,6 +136,19 @@ def _global_contract_label(identifier: Any) -> str:
     return f"global contract {identifier}"
 
 
+def _format_variant(value: Any) -> str:
+    """Render a serde externally-tagged enum variant (str or single-key dict) concisely."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and value:
+        name, details = next(iter(value.items()))
+        if isinstance(details, dict) and details:
+            formatted = ", ".join(f"{k}: {v}" for k, v in details.items())
+            return f"{name} ({formatted})"
+        return str(name)
+    return str(value)
+
+
 def _classify_invalid_tx(invalid_tx: dict[str, Any], error: dict[str, Any]) -> NearError | None:
     """The typed ``InvalidTxError`` variants of a rejected ``send_tx``, or ``None``.
 
@@ -117,17 +163,41 @@ def _classify_invalid_tx(invalid_tx: dict[str, Any], error: dict[str, Any]) -> N
             ak_nonce=nonce_info.get("ak_nonce"),
             data=error,
         )
-    if isinstance(invalid_tx.get("NotEnoughBalance"), dict):
-        balance_info = invalid_tx["NotEnoughBalance"]
-        return _insufficient_balance(balance_info, str(balance_info.get("signer_id")), error)
-    if isinstance(invalid_tx.get("NotEnoughGasKeyBalance"), dict):
+    if (balance_err := _classify_balance_tx_error(invalid_tx, error)) is not None:
+        return balance_err
+    if "Expired" in invalid_tx:
+        return TransactionExpiredError(data=error)
+    if isinstance(contract_info := invalid_tx.get("ContractNotFound"), dict):
+        return ContractNotFoundError(
+            f"account {contract_info.get('contract_id', 'unknown')}", data=error
+        )
+    for variant, code, label in _RETRYABLE_INVALID_TX:
+        if variant in invalid_tx:
+            rpc_err = RpcError(f"{label}: {invalid_tx[variant]}", retryable=True, data=error)
+            rpc_err.code = code
+            return rpc_err
+    if (validation := invalid_tx.get("ActionsValidation")) is not None:
+        rpc_err = RpcError(
+            f"Invalid transaction actions: {_format_variant(validation)}",
+            retryable=False,
+            data=error,
+        )
+        rpc_err.code = "INVALID_TRANSACTION"
+        return rpc_err
+    return None
+
+
+def _classify_balance_tx_error(
+    invalid_tx: dict[str, Any], error: dict[str, Any]
+) -> InsufficientBalanceError | None:
+    for key in ("NotEnoughBalance", "NotEnoughBalanceForDeposit"):
+        if isinstance(balance_info := invalid_tx.get(key), dict):
+            return _insufficient_balance(balance_info, str(balance_info.get("signer_id")), error)
+    if isinstance(balance_info := invalid_tx.get("NotEnoughGasKeyBalance"), dict):
         # The signing gas key's own prepaid balance could not cover the gas.
-        balance_info = invalid_tx["NotEnoughGasKeyBalance"]
         return _insufficient_balance(
             balance_info, f"the gas key of {balance_info.get('signer_id')}", error
         )
-    if "Expired" in invalid_tx:
-        return TransactionExpiredError(data=error)
     return None
 
 
@@ -138,10 +208,10 @@ def _insufficient_balance(
     available = balance_info.get("balance")
     return InsufficientBalanceError(
         f"Not enough balance: {subject} has "
-        f"{Amount.yocto(int(available)) if available else '?'}, needs "
-        f"{Amount.yocto(int(required)) if required else '?'}",
-        required=int(required) if required else None,
-        available=int(available) if available else None,
+        f"{Amount.yocto(int(available)) if available is not None else '?'}, needs "
+        f"{Amount.yocto(int(required)) if required is not None else '?'}",
+        required=int(required) if required is not None else None,
+        available=int(available) if available is not None else None,
         data=error,
     )
 
@@ -175,10 +245,16 @@ def _failure_of(outcome: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _action_error_kind(failure: dict[str, Any]) -> Any:
+    action_error = failure.get("ActionError")
+    return action_error.get("kind") if isinstance(action_error, dict) else None
+
+
 def _extract_panic(failure: dict[str, Any]) -> str | None:
-    fn_error = failure.get("ActionError", {}).get("kind", {}).get(
+    kind = _action_error_kind(failure)
+    fn_error = (kind.get("FunctionCallError") if isinstance(kind, dict) else None) or failure.get(
         "FunctionCallError"
-    ) or failure.get("FunctionCallError")
+    )
     if not isinstance(fn_error, dict):
         return None
     for key in ("ExecutionError", "HostError"):
@@ -189,13 +265,9 @@ def _extract_panic(failure: dict[str, Any]) -> str | None:
 
 
 def _summarize_failure(failure: dict[str, Any]) -> str:
-    kind = failure.get("ActionError", {}).get("kind")
-    if isinstance(kind, dict) and kind:
-        error_type, error_data = next(iter(kind.items()))
-        if isinstance(error_data, dict) and error_data:
-            details = ", ".join(f"{k}: {v}" for k, v in error_data.items())
-            return f"{error_type} ({details})"
-        return str(error_type)
+    kind = _action_error_kind(failure)
+    if isinstance(kind, str) or (isinstance(kind, dict) and kind):
+        return _format_variant(kind)
     return str(failure)
 
 
@@ -217,16 +289,41 @@ class _TransportBase:
         return {"jsonrpc": "2.0", "id": str(next(_request_ids)), "method": method, "params": params}
 
     def _handle(self, response: httpx.Response, method: str) -> Any:
+        retryable_status = _is_retryable_status(response.status_code)
         try:
             payload = response.json()
         except ValueError as exc:
             raise RpcError(
                 f"Non-JSON response from {self.rpc_url} (HTTP {response.status_code})",
                 method=method,
-                retryable=response.status_code >= 500,
+                retryable=retryable_status,
             ) from exc
-        if payload.get("error"):
-            raise classify_rpc_error(payload["error"], response.status_code)
+        if not isinstance(payload, dict):
+            raise RpcError(
+                f"Malformed JSON-RPC response from {self.rpc_url} (HTTP {response.status_code})",
+                method=method,
+                retryable=retryable_status,
+                data=payload,
+            )
+        if err_payload := payload.get("error"):
+            if isinstance(err_payload, dict):
+                err = classify_rpc_error(err_payload, response.status_code)
+                if isinstance(err, RpcError):
+                    err.method = method
+                raise err
+            raise RpcError(
+                f"RPC error from {self.rpc_url} (HTTP {response.status_code}): {err_payload}",
+                method=method,
+                retryable=retryable_status,
+                data=payload,
+            )
+        if response.status_code >= 400:
+            raise RpcError(
+                f"HTTP {response.status_code} response from {self.rpc_url}",
+                method=method,
+                retryable=retryable_status,
+                data=payload,
+            )
         return payload.get("result")
 
 

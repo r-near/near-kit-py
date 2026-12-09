@@ -15,6 +15,8 @@ from pyborsh import Borsh, BorshDeserializationError
 from pydantic import BaseModel, ValidationError
 
 from near import (
+    ExternalCall,
+    UniversalStateInit,
     add_full_access_key,
     add_gas_key,
     create_account,
@@ -24,6 +26,7 @@ from near import (
     publish_contract,
     transfer,
     transfer_to_gas_key,
+    universal_state_init,
     use_global_contract,
     withdraw_from_gas_key,
 )
@@ -33,10 +36,12 @@ from near.wire import (
     Action,
     AnyAction,
     AnyNonceMode,
+    AnyPublicKeyHandle,
     AnyTransactionNonce,
     DelegateAction,
     GlobalContractIdentifier,
     NonceMode,
+    PublicKeyHandleWire,
     PublicKeyWire,
     SignatureWire,
     SignedTransactionV1,
@@ -117,11 +122,12 @@ class TestActionDiscriminants:
             (deterministic_state_init(account_id="p.near", deposit="1 yocto"), 11),
             (transfer_to_gas_key(signer.public_key, "1 yocto"), 12),
             (withdraw_from_gas_key(signer.public_key, "1 yocto"), 13),
+            (universal_state_init(access_keys=[signer.public_key]), 15),
         ]
         for action, discriminant in cases:
             assert _action_bytes(action)[0] == discriminant, type(action).__name__
 
-    def test_all_fourteen_variants_round_trip_in_one_transaction(self):
+    def test_all_fifteen_variants_round_trip_in_one_transaction(self):
         kp = generate_key()
         signer = KeyPairSigner("alice.near", kp)
         tx = _tx(
@@ -140,19 +146,24 @@ class TestActionDiscriminants:
                 deterministic_state_init(code_hash=bytes(32), data={b"k": b"v"}, deposit="1 NEAR"),
                 transfer_to_gas_key(kp.public_key, "1 NEAR"),
                 withdraw_from_gas_key(kp.public_key, "1 NEAR"),
+                universal_state_init(access_keys=[kp.public_key], deposit="0 NEAR"),
             ],
             kp.public_key,
         )
         assert Transaction.from_borsh(tx.to_borsh()) == tx
 
-    def test_slot_14_is_deliberately_unmodeled(self):
-        # DelegateV2 (14) is left out while nearcore reworks it and 15
-        # (UniversalStateInit) is unreleased: the enum stops at 13, and the
-        # decoder refuses the discriminant rather than misreading a later one.
-        assert len(get_args(AnyAction)) == 14
-        raw = _tx([]).to_borsh()[:-4] + _u32(1) + b"\x0e" + bytes(64)
-        with pytest.raises(BorshDeserializationError):
-            Transaction.from_borsh(raw)
+    def test_slot_14_is_rejected_and_slot_15_is_universal_state_init(self):
+        # Slot 14 (DelegateV2) is reserved as a placeholder omitted from AnyAction;
+        # slot 15 (UniversalStateInit) carries discriminant 0x0f.
+        assert len(get_args(AnyAction)) == 15
+        for payload in (b"\x0e", b"\x0e" + bytes(64)):
+            raw = _tx([]).to_borsh()[:-4] + _u32(1) + payload
+            with pytest.raises(BorshDeserializationError):
+                Transaction.from_borsh(raw)
+
+        usi = universal_state_init(access_keys=[generate_key().public_key], deposit="1 yocto")
+        raw_action = _action_bytes(usi)
+        assert raw_action == b"\x0f" + _bytes(usi.state_init) + _u128(1)
 
 
 class TestGlobalContractLayout:
@@ -384,6 +395,18 @@ class TestNonDelegateActionGuard:
                 public_key=to_wire_public_key(signer.public_key),
             )
 
+    def test_withdraw_from_gas_key_rejected_in_delegate(self):
+        pk = generate_key().public_key
+        with pytest.raises(ValidationError):
+            DelegateAction(
+                sender_id="alice.near",
+                receiver_id="bob.near",
+                actions=[withdraw_from_gas_key(pk, "1 yocto")],  # type: ignore[list-item]
+                nonce=1,
+                max_block_height=2,
+                public_key=to_wire_public_key(pk),
+            )
+
     def test_new_actions_keep_discriminants_inside_a_delegate(self):
         pk = generate_key().public_key
         delegate = DelegateAction(
@@ -394,7 +417,7 @@ class TestNonDelegateActionGuard:
                 use_global_contract(account_id="p.near"),
                 deterministic_state_init(account_id="p.near", deposit="1 yocto"),
                 transfer_to_gas_key(pk, "1 yocto"),
-                withdraw_from_gas_key(pk, "1 yocto"),
+                universal_state_init(access_keys=[pk], deposit="0 NEAR"),
             ],
             nonce=1,
             max_block_height=2,
@@ -404,6 +427,104 @@ class TestNonDelegateActionGuard:
         body = raw[len(_string("alice.near") + _string("bob.near")) + 4 :]
         assert body[0] == 9
         assert DelegateAction.from_borsh(raw) == delegate
+
+    def test_universal_state_init_keeps_discriminant_15_in_delegate(self):
+        pk = generate_key().public_key
+        usi = universal_state_init(access_keys=[pk])
+        delegate = DelegateAction(
+            sender_id="alice.near",
+            receiver_id="bob.near",
+            actions=[usi],
+            nonce=1,
+            max_block_height=2,
+            public_key=to_wire_public_key(pk),
+        )
+        raw = delegate.to_borsh()
+        body = raw[len(_string("alice.near") + _string("bob.near")) + 4 :]
+        assert body[0] == 15
+        assert DelegateAction.from_borsh(raw) == delegate
+
+
+class _HandleHolder(Borsh, BaseModel):
+    handle: AnyPublicKeyHandle
+
+
+class TestPublicKeyHandleWire:
+    def test_tags_and_round_trip(self):
+        cases = [
+            (PublicKeyHandleWire.Ed25519(data=bytes([1] * 32)), 0),
+            (PublicKeyHandleWire.Secp256k1(data=bytes([2] * 64)), 1),
+            (PublicKeyHandleWire.MlDsa65Hash(data=bytes([3] * 32)), 3),
+        ]
+        for handle, expected_tag in cases:
+            raw = _HandleHolder(handle=handle).to_borsh()
+            assert raw[0] == expected_tag
+            assert _HandleHolder.from_borsh(raw).handle == handle
+
+    @pytest.mark.parametrize("bad", [b"\x02", b"\x02" + bytes(32)])
+    def test_tag_2_rejected_on_decode(self, bad):
+        with pytest.raises(BorshDeserializationError):
+            _HandleHolder.from_borsh(bad)
+
+
+class TestExternalCall:
+    def test_golden_hex_vectors(self):
+        no_si = ExternalCall("ab", b"\x07")
+        assert no_si.to_bytes().hex() == "ff00020000006162010000000700"
+        assert ExternalCall.from_bytes(no_si.to_bytes()) == no_si
+        assert ExternalCall.from_base64(no_si.to_base64()) == no_si
+
+        with_si = ExternalCall("ab", b"\x07", state_init=b"\x04\x05")
+        assert with_si.to_bytes().hex() == "ff00020000006162010000000701020000000405"
+        assert ExternalCall.from_bytes(with_si.to_bytes()) == with_si
+        assert ExternalCall.from_base64(with_si.to_base64()) == with_si
+
+    def test_accepts_universal_state_init_model(self):
+        usi = UniversalStateInit(access_keys=[generate_key().public_key])
+        call = ExternalCall("app.near", b"hi", state_init=usi)
+        assert call.state_init == usi.to_borsh()
+        assert ExternalCall.from_bytes(call.to_bytes()) == call
+
+    def test_call_hash_and_unique_id(self):
+        c1 = ExternalCall("ab", b"\x07")
+        c2 = ExternalCall("ab", b"\x07", state_init=b"\x04\x05")
+        expected_hash = hashlib.sha256(bytes.fromhex("ff00020000006162010000000700")).digest()
+        assert c1.call_hash() == base58.b58encode(expected_hash).decode()
+        assert c2.call_hash() == c1.call_hash()
+
+        height = 123_456
+        expected_uid = hashlib.sha256(expected_hash + height.to_bytes(8, "little")).digest()
+        assert c1.unique_id(height) == base58.b58encode(expected_uid).decode()
+        assert c2.unique_id(height) == c1.unique_id(height)
+
+        with pytest.raises(TypeError, match="block_height"):
+            c1.unique_id(True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="block_height"):
+            c1.unique_id(-1)
+        with pytest.raises(ValueError, match="block_height"):
+            c1.unique_id(1 << 64)
+
+    @pytest.mark.parametrize(
+        "bad_hex",
+        [
+            "",
+            "ff",
+            "fe00020000006162010000000700",  # bad escape byte
+            "ff01020000006162010000000700",  # unsupported version
+            "ff0002000000fffe010000000700",  # invalid UTF-8 contract_id
+            "ff00020000006162010000000702",  # invalid option tag
+            "ff0002000000616201000000070000",  # trailing byte
+            "ff00020000006162010000000701050000000405",  # truncated state_init
+        ],
+    )
+    def test_from_bytes_rejects_malformed(self, bad_hex):
+        with pytest.raises(ValueError, match="Malformed ExternalCall"):
+            ExternalCall.from_bytes(bytes.fromhex(bad_hex))
+
+    @pytest.mark.parametrize("bad_b64", ["", "!!!not-base64!!!"])
+    def test_from_base64_rejects_invalid(self, bad_b64):
+        with pytest.raises(ValueError, match="Malformed ExternalCall"):
+            ExternalCall.from_base64(bad_b64)
 
 
 # ---------------------------------------------------------------------------

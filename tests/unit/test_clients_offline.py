@@ -165,3 +165,45 @@ class TestGasKeyIndexValidation:
                     [transfer("1 yocto")],
                     gas_key_index=True,  # type: ignore[arg-type]
                 )
+
+
+class TestExplicitNonceValidation:
+    """Bad explicit nonces fail before any network round trip."""
+
+    def test_sync(self, clean_env, signer):
+        with Near("sandbox", signer=signer) as near:
+            with pytest.raises(ValueError, match="nonce"):
+                near.send_transaction("bob.sandbox", [transfer("1 yocto")], nonce=-1)
+            with pytest.raises(TypeError, match="nonce"):
+                near.send_transaction("bob.sandbox", [transfer("1 yocto")], nonce=True)
+
+    async def test_async(self, clean_env, signer):
+        async with AsyncNear("sandbox", signer=signer) as near:
+            with pytest.raises(ValueError, match="nonce"):
+                await near.send_transaction("bob.sandbox", [transfer("1 yocto")], nonce=1 << 64)
+            with pytest.raises(TypeError, match="nonce"):
+                await near.send_transaction(
+                    "bob.sandbox",
+                    [transfer("1 yocto")],
+                    nonce="1",  # type: ignore[arg-type]
+                )
+
+
+def test_top_level_215_exports():
+    import near
+
+    for name in (
+        "ExternalCall",
+        "UninitializedAccountError",
+        "UniversalStateInit",
+        "decode_signed_delegate",
+        "decode_universal_state_init",
+        "derive_universal_account_id",
+        "encode_signed_delegate",
+        "is_universal_account_id",
+        "public_key_handle",
+        "sign_delegate_action",
+        "universal_state_init",
+    ):
+        assert name in near.__all__
+        assert hasattr(near, name)

@@ -21,6 +21,7 @@ __all__ = [
     "RpcError",
     "SignerRequiredError",
     "TransactionExpiredError",
+    "UninitializedAccountError",
     "UnitParseError",
 ]
 
@@ -61,6 +62,16 @@ class AccountNotFoundError(NearError):
 
     def __init__(self, account_id: str, *, data: Any = None) -> None:
         super().__init__(f"Account not found: {account_id}", data=data)
+        self.account_id = account_id
+
+
+class UninitializedAccountError(NearError):
+    """The universal (``0u``) account holds balance but has not been initialized yet."""
+
+    code = "UNINITIALIZED_ACCOUNT"
+
+    def __init__(self, account_id: str, *, data: Any = None) -> None:
+        super().__init__(f"Account not initialized: {account_id}", data=data)
         self.account_id = account_id
 
 

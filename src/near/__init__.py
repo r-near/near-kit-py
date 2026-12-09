@@ -16,6 +16,7 @@ connection pool)::
     client.call("counter.testnet", "increment", deposit="0.1 NEAR")
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 from .aclient import AsyncNear
@@ -33,10 +34,12 @@ from .actions import (
     stake,
     transfer,
     transfer_to_gas_key,
+    universal_state_init,
     use_global_contract,
     withdraw_from_gas_key,
 )
 from .client import Near
+from .delegate import decode_signed_delegate, encode_signed_delegate, sign_delegate_action
 from .errors import (
     AccessKeyNotFoundError,
     AccountNotFoundError,
@@ -50,6 +53,7 @@ from .errors import (
     RpcError,
     SignerRequiredError,
     TransactionExpiredError,
+    UninitializedAccountError,
     UnitParseError,
 )
 from .keys import (
@@ -68,9 +72,17 @@ from .keys import (
 )
 from .models import AccessKeyView, AccountView, ContractCode, KeyInfo, TransactionResult
 from .nep413 import SignedMessage, generate_nonce, verify_message
-from .state_init import derive_deterministic_account_id, is_deterministic_account_id
+from .state_init import (
+    decode_universal_state_init,
+    derive_deterministic_account_id,
+    derive_universal_account_id,
+    is_deterministic_account_id,
+    is_universal_account_id,
+    public_key_handle,
+)
 from .tokens import FTMetadata, TokenAmount
 from .units import DEFAULT_GAS, MAX_GAS, ONE_YOCTO, ZERO, Amount, Gas
+from .wire import DeterministicAccountStateInit, ExternalCall, UniversalStateInit
 
 __version__ = "1.3.0"
 
@@ -84,15 +96,16 @@ __version__ = "1.3.0"
 def view(
     contract_id: str,
     method: str,
-    args: dict[str, Any] | bytes | None = None,
+    args: dict[str, Any] | Sequence[Any] | bytes | None = None,
     *,
     network: str | None = None,
     rpc_url: str | None = None,
     block: int | str | None = None,
+    state_init: DeterministicAccountStateInit | UniversalStateInit | bytes | None = None,
 ) -> Any:
     """One-shot read-only contract call (defaults to mainnet)."""
     with Near(network, rpc_url=rpc_url) as client:
-        return client.view(contract_id, method, args, block=block)
+        return client.view(contract_id, method, args, block=block, state_init=state_init)
 
 
 def balance(account_id: str, *, network: str | None = None, rpc_url: str | None = None) -> Amount:
@@ -132,6 +145,7 @@ __all__ = [
     "ContractNotFoundError",
     "ContractPanicError",
     "Ed25519KeyPair",
+    "ExternalCall",
     "FTMetadata",
     "Gas",
     "InsufficientBalanceError",
@@ -152,7 +166,9 @@ __all__ = [
     "TokenAmount",
     "TransactionExpiredError",
     "TransactionResult",
+    "UninitializedAccountError",
     "UnitParseError",
+    "UniversalStateInit",
     "account",
     "account_exists",
     "add_full_access_key",
@@ -160,23 +176,31 @@ __all__ = [
     "add_gas_key",
     "balance",
     "create_account",
+    "decode_signed_delegate",
+    "decode_universal_state_init",
     "delete_account",
     "delete_key",
     "deploy_contract",
     "derive_deterministic_account_id",
+    "derive_universal_account_id",
     "deterministic_state_init",
+    "encode_signed_delegate",
     "function_call",
     "generate_key",
     "generate_nonce",
     "generate_seed_phrase",
     "is_deterministic_account_id",
+    "is_universal_account_id",
     "is_valid_account_id",
     "key_from_seed_phrase",
     "parse_key",
+    "public_key_handle",
     "publish_contract",
+    "sign_delegate_action",
     "stake",
     "transfer",
     "transfer_to_gas_key",
+    "universal_state_init",
     "use_global_contract",
     "validate_account_id",
     "verify_message",

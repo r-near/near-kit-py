@@ -23,19 +23,23 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from .keys import PublicKey
+from .keys import KeyPair, PublicKey
 from .units import DEFAULT_GAS, ZERO, Amount, Gas, as_amount, as_gas
 from .wire import (
     MAX_GAS_KEY_NONCES,
     AccessKey,
     AccessKeyPermission,
     Action,
+    AnyGlobalContractIdentifier,
+    AnyPublicKeyHandle,
     DeterministicAccountStateInit,
     FunctionCallPermission,
     GasKeyInfo,
     GlobalContractDeployMode,
+    UniversalStateInit,
     to_global_contract_identifier,
     to_wire_public_key,
+    to_wire_public_key_handle,
 )
 
 __all__ = [
@@ -53,6 +57,7 @@ __all__ = [
     "stake",
     "transfer",
     "transfer_to_gas_key",
+    "universal_state_init",
     "use_global_contract",
     "withdraw_from_gas_key",
 ]
@@ -66,6 +71,10 @@ def encode_args(args: dict[str, Any] | Sequence[Any] | bytes | None) -> bytes:
     """
     if args is None:
         return b"{}"
+    if isinstance(args, str):
+        raise TypeError(
+            "Function call args cannot be a str; pass a dict/list (JSON-encoded) or raw bytes"
+        )
     if isinstance(args, bytes):
         return args
     return json.dumps(args, separators=(",", ":")).encode()
@@ -271,3 +280,47 @@ def deterministic_state_init(
     return Action.DeterministicStateInit(
         state_init=state_init, deposit=int(as_amount(deposit, "deposit"))
     )
+
+
+def universal_state_init(
+    *,
+    code_hash: str | bytes | None = None,
+    account_id: str | None = None,
+    data: Mapping[bytes, bytes] | None = None,
+    access_keys: Sequence[str | PublicKey | KeyPair | AnyPublicKeyHandle] = (),
+    state_init: UniversalStateInit | bytes | None = None,
+    deposit: str | Amount = ZERO,
+) -> Action.UniversalStateInit:
+    """Initialize a NEP-655 universal (``0u``) account.
+
+    Pass either a prebuilt ``state_init`` (:class:`~near.wire.UniversalStateInit`
+    or raw Borsh bytes) or component fields (``code_hash`` / ``account_id``,
+    ``data``, ``access_keys``). ``deposit`` defaults to ``ZERO`` so a pre-funded
+    ``0u`` account can self-bootstrap without attaching extra NEAR.
+    """
+    if state_init is not None:
+        if any(x is not None for x in (code_hash, account_id, data)) or access_keys:
+            raise ValueError(
+                "Pass either state_init= or code_hash=/account_id=/data=/access_keys=, not both"
+            )
+        if isinstance(state_init, UniversalStateInit):
+            raw = state_init.to_borsh()
+        elif isinstance(state_init, (bytes, bytearray, memoryview)):
+            raw = bytes(state_init)
+        else:
+            raise TypeError(
+                f"state_init must be UniversalStateInit or bytes, got {type(state_init).__name__}"
+            )
+    else:
+        code: AnyGlobalContractIdentifier | None = (
+            None
+            if code_hash is None and account_id is None
+            else to_global_contract_identifier(code_hash=code_hash, account_id=account_id)
+        )
+        built = UniversalStateInit(
+            code=code,
+            data=list((data or {}).items()),
+            access_keys=[to_wire_public_key_handle(k) for k in access_keys],
+        )
+        raw = built.to_borsh()
+    return Action.UniversalStateInit(state_init=raw, deposit=int(as_amount(deposit, "deposit")))
