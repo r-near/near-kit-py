@@ -18,7 +18,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from itertools import pairwise
@@ -40,6 +39,9 @@ from .keys import (
     KeyType,
     MlDsa65KeyPair,
     PublicKey,
+    _b58decode,
+    is_valid_account_id,
+    ml_dsa_65_public_key_hash,
 )
 
 if TYPE_CHECKING:
@@ -54,27 +56,8 @@ NEP413_MESSAGE_TAG = (1 << 31) + 413  # off-chain message signing
 # AccessKeyPermission::MAX_NONCES_FOR_GAS_KEY).
 MAX_GAS_KEY_NONCES = 1024
 
-# Domain prefix for ML-DSA-65 compact on-trie handles (nearcore hash_domain.rs).
-ML_DSA_65_HANDLE_DOMAIN = b"near:ml-dsa-65-pubkey-hash:v1"
-
 # Reserved method name for NEP-667 unsigned external contract calls.
 EXTERNAL_CALL_METHOD = "__external_call"
-
-_ASCII_ACCOUNT_ID_RE = re.compile(r"(([a-z0-9]+[-_])*[a-z0-9]+\.)*([a-z0-9]+[-_])*[a-z0-9]+")
-
-
-def _is_valid_ascii_account_id(account_id: str) -> bool:
-    """Strict ASCII NEAR account ID check (no Unicode digits, no BOM, no trailing newline)."""
-    return 2 <= len(account_id) <= 64 and _ASCII_ACCOUNT_ID_RE.fullmatch(account_id) is not None
-
-
-def _strict_b58decode(text: str, context: str) -> bytes:
-    if not text or any(ch.isspace() for ch in text):
-        raise InvalidKeyError(f"Invalid base58 in key: {context!r}")
-    try:
-        return base58.b58decode(text)
-    except ValueError as exc:
-        raise InvalidKeyError(f"Invalid base58 in key: {context!r}") from exc
 
 
 class PublicKeyWire(BorshEnum):
@@ -146,10 +129,6 @@ def _handle_sort_key(handle: AnyPublicKeyHandle) -> tuple[int, bytes]:
     return (_HANDLE_TAG_BY_VARIANT[handle.variant], handle.data)
 
 
-def _ml_dsa_65_pubkey_hash(data: bytes) -> bytes:
-    return hashlib.sha3_256(ML_DSA_65_HANDLE_DOMAIN + data).digest()
-
-
 def to_wire_public_key_handle(
     key: str | PublicKey | KeyPair | AnyPublicKeyHandle,
 ) -> AnyPublicKeyHandle:
@@ -185,7 +164,7 @@ def to_wire_public_key_handle(
                     f"ml-dsa-65 public key must be {ML_DSA_65_PUBLIC_KEY_LENGTH} bytes, "
                     f"got {len(key.data)}"
                 )
-            return PublicKeyHandleWire.MlDsa65Hash(data=_ml_dsa_65_pubkey_hash(key.data))
+            return PublicKeyHandleWire.MlDsa65Hash(data=ml_dsa_65_public_key_hash(key.data))
         raise InvalidKeyError(f"Unsupported key type: {key.key_type}")
     if isinstance(key, str):
         return _parse_public_key_handle_str(key)
@@ -194,27 +173,27 @@ def to_wire_public_key_handle(
 
 def _parse_public_key_handle_str(key: str) -> AnyPublicKeyHandle:
     if key.startswith(ML_DSA_65_HASH_PREFIX):
-        raw = _strict_b58decode(key[len(ML_DSA_65_HASH_PREFIX) :], key)
+        raw = _b58decode(key[len(ML_DSA_65_HASH_PREFIX) :], key)
         if len(raw) != 32:
             raise InvalidKeyError(f"ml-dsa-65-hash handle must be 32 bytes, got {len(raw)}")
         return PublicKeyHandleWire.MlDsa65Hash(data=raw)
     if key.startswith(ED25519_PREFIX):
-        raw = _strict_b58decode(key[len(ED25519_PREFIX) :], key)
+        raw = _b58decode(key[len(ED25519_PREFIX) :], key)
         if len(raw) != 32:
             raise InvalidKeyError(f"ed25519 public key must be 32 bytes, got {len(raw)}")
         return PublicKeyHandleWire.Ed25519(data=raw)
     if key.startswith(SECP256K1_PREFIX):
-        raw = _strict_b58decode(key[len(SECP256K1_PREFIX) :], key)
+        raw = _b58decode(key[len(SECP256K1_PREFIX) :], key)
         if len(raw) != 64:
             raise InvalidKeyError(f"secp256k1 public key must be 64 bytes, got {len(raw)}")
         return PublicKeyHandleWire.Secp256k1(data=raw)
     if key.startswith(ML_DSA_65_PREFIX):
-        raw = _strict_b58decode(key[len(ML_DSA_65_PREFIX) :], key)
+        raw = _b58decode(key[len(ML_DSA_65_PREFIX) :], key)
         if len(raw) != ML_DSA_65_PUBLIC_KEY_LENGTH:
             raise InvalidKeyError(
                 f"ml-dsa-65 public key must be {ML_DSA_65_PUBLIC_KEY_LENGTH} bytes, got {len(raw)}"
             )
-        return PublicKeyHandleWire.MlDsa65Hash(data=_ml_dsa_65_pubkey_hash(raw))
+        return PublicKeyHandleWire.MlDsa65Hash(data=ml_dsa_65_public_key_hash(raw))
     raise InvalidKeyError(f"Unsupported public key handle: {key!r}")
 
 
@@ -403,7 +382,7 @@ class UniversalStateInit(Borsh, BaseModel):
     def _validate_code(
         cls, value: AnyGlobalContractIdentifier | None
     ) -> AnyGlobalContractIdentifier | None:
-        if isinstance(value, GlobalContractIdentifier.AccountId) and not _is_valid_ascii_account_id(
+        if isinstance(value, GlobalContractIdentifier.AccountId) and not is_valid_account_id(
             value.account_id
         ):
             raise ValueError(f"invalid global contract account_id: {value.account_id!r}")
@@ -503,7 +482,7 @@ def _decode_usi_code(cursor: _BorshCursor) -> AnyGlobalContractIdentifier | None
             acct = acct_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("Malformed UniversalStateInit: invalid UTF-8 in account_id") from exc
-        if acct.startswith("\ufeff") or not _is_valid_ascii_account_id(acct):
+        if acct.startswith("\ufeff") or not is_valid_account_id(acct):
             raise ValueError(f"Malformed UniversalStateInit: invalid code account_id {acct!r}")
         return GlobalContractIdentifier.AccountId(account_id=acct)
     raise ValueError(
