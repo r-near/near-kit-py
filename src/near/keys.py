@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, overload, runtime_checkable
 
 import base58
 from cryptography.exceptions import InvalidSignature
@@ -52,6 +52,7 @@ ED25519_PREFIX = "ed25519:"
 SECP256K1_PREFIX = "secp256k1:"
 ML_DSA_65_PREFIX = "ml-dsa-65:"
 ML_DSA_65_HASH_PREFIX = "ml-dsa-65-hash:"
+_ML_DSA_65_HANDLE_DOMAIN = b"near:ml-dsa-65-pubkey-hash:v1"
 
 ML_DSA_65_SEED_LENGTH = 32
 ML_DSA_65_PUBLIC_KEY_LENGTH = 1952
@@ -59,7 +60,9 @@ ML_DSA_65_PUBLIC_KEY_LENGTH = 1952
 # pyca/cryptography can only import the 32-byte seed form.
 ML_DSA_65_EXPANDED_SECRET_LENGTH = 4032
 
-_ACCOUNT_ID_RE = re.compile(r"^(([a-z\d]+[-_])*[a-z\d]+\.)*([a-z\d]+[-_])*[a-z\d]+$")
+_KeyTypeName = Literal["ed25519", "ml-dsa-65"]
+
+_ACCOUNT_ID_RE = re.compile(r"(([a-z0-9]+[-_])*[a-z0-9]+\.)*([a-z0-9]+[-_])*[a-z0-9]+")
 
 
 class KeyType(IntEnum):
@@ -70,6 +73,28 @@ class KeyType(IntEnum):
     ML_DSA_65 = 2
 
 
+_PUBLIC_KEY_PREFIXES: dict[KeyType, str] = {
+    KeyType.ED25519: ED25519_PREFIX,
+    KeyType.SECP256K1: SECP256K1_PREFIX,
+    KeyType.ML_DSA_65: ML_DSA_65_PREFIX,
+}
+
+_PUBLIC_KEY_LENGTHS: dict[KeyType, int] = {
+    KeyType.ED25519: 32,
+    KeyType.SECP256K1: 64,
+    KeyType.ML_DSA_65: ML_DSA_65_PUBLIC_KEY_LENGTH,
+}
+
+
+def _ml_dsa_65_public_key_hash(data: bytes) -> bytes:
+    """Compute the 32-byte SHA3-256 handle hash for raw ML-DSA-65 public key bytes."""
+    if len(data) != ML_DSA_65_PUBLIC_KEY_LENGTH:
+        raise InvalidKeyError(
+            f"ml-dsa-65 public key must be {ML_DSA_65_PUBLIC_KEY_LENGTH} bytes, got {len(data)}"
+        )
+    return hashlib.sha3_256(_ML_DSA_65_HANDLE_DOMAIN + data).digest()
+
+
 @dataclass(frozen=True)
 class PublicKey:
     """A NEAR public key: curve type plus raw key bytes."""
@@ -77,13 +102,32 @@ class PublicKey:
     key_type: KeyType
     data: bytes = field(repr=False)
 
+    def __post_init__(self) -> None:
+        expected = _PUBLIC_KEY_LENGTHS.get(self.key_type)
+        if expected is None:
+            raise InvalidKeyError(f"Unsupported key type: {self.key_type!r}")
+        if len(self.data) != expected:
+            prefix = _PUBLIC_KEY_PREFIXES[self.key_type].rstrip(":")
+            raise InvalidKeyError(
+                f"{prefix} public key must be {expected} bytes, got {len(self.data)}"
+            )
+
     def __str__(self) -> str:
-        prefix = {
-            KeyType.ED25519: ED25519_PREFIX,
-            KeyType.SECP256K1: SECP256K1_PREFIX,
-            KeyType.ML_DSA_65: ML_DSA_65_PREFIX,
-        }[self.key_type]
-        return prefix + base58.b58encode(self.data).decode()
+        return _PUBLIC_KEY_PREFIXES[self.key_type] + base58.b58encode(self.data).decode()
+
+    @property
+    def handle(self) -> str:
+        """On-chain public key handle string.
+
+        Returns ``ml-dsa-65-hash:<base58>`` (domain-separated SHA3-256 hash) for
+        ML-DSA-65 keys, and ``str(self)`` for Ed25519 and Secp256k1 keys.
+        """
+        if self.key_type == KeyType.ML_DSA_65:
+            return (
+                ML_DSA_65_HASH_PREFIX
+                + base58.b58encode(_ml_dsa_65_public_key_hash(self.data)).decode()
+            )
+        return str(self)
 
     def __repr__(self) -> str:
         return f"PublicKey('{self}')"
@@ -96,18 +140,13 @@ class PublicKey:
                 f"{key_string!r} is an on-chain ML-DSA-65 view handle (a 32-byte hash), "
                 "not a full public key; it cannot sign or be added as a key"
             )
-        for prefix, key_type, length in (
-            (ED25519_PREFIX, KeyType.ED25519, 32),
-            (SECP256K1_PREFIX, KeyType.SECP256K1, 64),
-            (ML_DSA_65_PREFIX, KeyType.ML_DSA_65, ML_DSA_65_PUBLIC_KEY_LENGTH),
+        for prefix, key_type in (
+            (ED25519_PREFIX, KeyType.ED25519),
+            (SECP256K1_PREFIX, KeyType.SECP256K1),
+            (ML_DSA_65_PREFIX, KeyType.ML_DSA_65),
         ):
             if key_string.startswith(prefix):
-                data = _b58decode(key_string[len(prefix) :], key_string)
-                if len(data) != length:
-                    raise InvalidKeyError(
-                        f"{prefix.rstrip(':')} public key must be {length} bytes, got {len(data)}"
-                    )
-                return cls(key_type, data)
+                return cls(key_type, _b58decode(key_string[len(prefix) :], key_string))
         raise InvalidKeyError(f"Unsupported public key type: {key_string!r}")
 
     def verify(self, signature: bytes, message: bytes) -> bool:
@@ -260,49 +299,134 @@ def parse_key(key_string: str) -> KeyPair:
     raise InvalidKeyError(f"Unsupported key type: {key_string!r}")
 
 
-def generate_key() -> Ed25519KeyPair:
-    """Generate a new random ed25519 key pair."""
+def _resolve_key_type(key_type: _KeyTypeName | KeyType) -> KeyType:
+    if key_type == "ed25519" or key_type is KeyType.ED25519:
+        return KeyType.ED25519
+    if key_type == "ml-dsa-65" or key_type is KeyType.ML_DSA_65:
+        return KeyType.ML_DSA_65
+    raise InvalidKeyError(f"Unsupported key type: {key_type!r}. Expected 'ed25519' or 'ml-dsa-65'")
+
+
+@overload
+def generate_key(
+    key_type: Literal["ed25519", KeyType.ED25519] = "ed25519",
+) -> Ed25519KeyPair: ...
+
+
+@overload
+def generate_key(
+    key_type: Literal["ml-dsa-65", KeyType.ML_DSA_65],
+) -> MlDsa65KeyPair: ...
+
+
+def generate_key(key_type: _KeyTypeName | KeyType = "ed25519") -> KeyPair:
+    """Generate a new random key pair (``"ed25519"`` or ``"ml-dsa-65"``)."""
+    resolved = _resolve_key_type(key_type)
+    if resolved is KeyType.ML_DSA_65:
+        return MlDsa65KeyPair.generate()
     return Ed25519KeyPair.generate()
 
 
 # ---------------------------------------------------------------------------
-# Seed phrases (BIP-39 + SLIP-0010, NEAR path m/44'/397'/0')
+# Seed phrases (BIP-39 + SLIP-0010, NEP-649, NEAR path m/44'/397'/0')
 # ---------------------------------------------------------------------------
 
 _NEAR_HD_PATH = "m/44'/397'/0'"
 _HARDENED = 0x80000000
+_SLIP10_PATH_RE = re.compile(r"m(?:/[0-9]+['H])*")
+_ED25519_WORD_COUNTS = (12, 15, 18, 21, 24)
+_ML_DSA_65_WORD_COUNTS = (18, 21, 24)
+_SLIP10_SALTS: dict[KeyType, bytes] = {
+    KeyType.ED25519: b"ed25519 seed",
+    KeyType.ML_DSA_65: b"ML-DSA-65 seed",
+}
 
 
-def generate_seed_phrase(word_count: int = 12) -> str:
-    """Generate a BIP-39 seed phrase (12, 15, 18, 21, or 24 words)."""
-    if word_count not in (12, 15, 18, 21, 24):
+def generate_seed_phrase(
+    word_count: int | None = None,
+    *,
+    key_type: _KeyTypeName | KeyType = "ed25519",
+) -> str:
+    """Generate a BIP-39 seed phrase.
+
+    Defaults to 12 words for ``"ed25519"`` (allows 12, 15, 18, 21, or 24) and
+    24 words for ``"ml-dsa-65"`` (NEP-649 requires at least 18 words: 18, 21,
+    or 24).
+    """
+    resolved = _resolve_key_type(key_type)
+    if word_count is None:
+        word_count = 24 if resolved is KeyType.ML_DSA_65 else 12
+    if isinstance(word_count, bool):
+        raise InvalidKeyError("word_count must be an integer, not bool")
+    if resolved is KeyType.ML_DSA_65:
+        if word_count not in _ML_DSA_65_WORD_COUNTS:
+            raise InvalidKeyError(
+                "NEP-649 requires at least 18 words for ml-dsa-65 seed phrases "
+                "(word_count must be one of 18, 21, 24)"
+            )
+    elif word_count not in _ED25519_WORD_COUNTS:
         raise InvalidKeyError("word_count must be one of 12, 15, 18, 21, 24")
     return Mnemonic("english").generate(strength=word_count * 32 // 3)
 
 
-def key_from_seed_phrase(phrase: str, path: str = _NEAR_HD_PATH) -> Ed25519KeyPair:
-    """Derive the ed25519 key pair for a BIP-39 seed phrase (NEAR CLI/wallet compatible)."""
+@overload
+def key_from_seed_phrase(
+    phrase: str,
+    path: str = _NEAR_HD_PATH,
+    *,
+    key_type: Literal["ed25519", KeyType.ED25519] = "ed25519",
+) -> Ed25519KeyPair: ...
+
+
+@overload
+def key_from_seed_phrase(
+    phrase: str,
+    path: str = _NEAR_HD_PATH,
+    *,
+    key_type: Literal["ml-dsa-65", KeyType.ML_DSA_65],
+) -> MlDsa65KeyPair: ...
+
+
+def key_from_seed_phrase(
+    phrase: str,
+    path: str = _NEAR_HD_PATH,
+    *,
+    key_type: _KeyTypeName | KeyType = "ed25519",
+) -> KeyPair:
+    """Derive a key pair from a BIP-39 seed phrase via SLIP-0010 (NEP-649)."""
+    resolved = _resolve_key_type(key_type)
     normalized = " ".join(word.lower() for word in phrase.strip().split())
     if not Mnemonic("english").check(normalized):
         raise InvalidKeyError("Invalid BIP-39 seed phrase")
     seed = Mnemonic.to_seed(normalized, passphrase="")
-    return Ed25519KeyPair(_slip10_derive(path, seed))
+    derived, _ = _slip10_derive(path, seed, salt=_SLIP10_SALTS[resolved])
+    if resolved is KeyType.ML_DSA_65:
+        return MlDsa65KeyPair(derived)
+    return Ed25519KeyPair(derived)
 
 
-def _slip10_derive(path: str, seed: bytes) -> bytes:
-    """SLIP-0010 ed25519 derivation (hardened segments only)."""
-    if not re.match(r"^m(/\d+')+$", path):
+def _slip10_derive(
+    path: str,
+    seed: bytes,
+    *,
+    salt: bytes = b"ed25519 seed",
+) -> tuple[bytes, bytes]:
+    """SLIP-0010 hardened derivation returning ``(key, chain_code)``."""
+    if _SLIP10_PATH_RE.fullmatch(path) is None:
         raise InvalidKeyError(
             f"Invalid derivation path: {path!r}. Must be hardened, e.g. {_NEAR_HD_PATH!r}"
         )
-    digest = hmac.new(b"ed25519 seed", seed, hashlib.sha512).digest()
+    digest = hmac.new(salt, seed, hashlib.sha512).digest()
     key, chain = digest[:32], digest[32:]
     for segment in path.split("/")[1:]:
-        index = int(segment.rstrip("'")) + _HARDENED
+        raw_index = int(segment[:-1])
+        if not 0 <= raw_index < _HARDENED:
+            raise InvalidKeyError(f"Derivation path index out of range in {path!r}: {raw_index}")
+        index = raw_index + _HARDENED
         data = b"\x00" + key + index.to_bytes(4, "big")
         digest = hmac.new(chain, data, hashlib.sha512).digest()
         key, chain = digest[:32], digest[32:]
-    return key
+    return key, chain
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +476,7 @@ def load_credentials(
 
 def is_valid_account_id(account_id: str) -> bool:
     """Whether ``account_id`` satisfies NEAR's account naming rules."""
-    return 2 <= len(account_id) <= 64 and _ACCOUNT_ID_RE.match(account_id) is not None
+    return 2 <= len(account_id) <= 64 and _ACCOUNT_ID_RE.fullmatch(account_id) is not None
 
 
 def validate_account_id(account_id: str) -> str:
@@ -363,6 +487,8 @@ def validate_account_id(account_id: str) -> str:
 
 
 def _b58decode(text: str, context: str) -> bytes:
+    if not text or any(ch.isspace() for ch in text):
+        raise InvalidKeyError(f"Invalid base58 in key: {context!r}")
     try:
         return base58.b58decode(text)
     except ValueError as exc:

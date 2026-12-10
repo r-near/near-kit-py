@@ -17,9 +17,9 @@ near.balance("alice.near")                       # -> Amount('42.5 NEAR')
 
 Human-readable everywhere — `"10 NEAR"` and `"30 Tgas"`, never
 `10000000000000000000000000`. Typed errors, exact integer math, sync *and*
-async, post-quantum keys, and the full nearcore 2.13 action set (global
-contracts, gas keys, deterministic accounts). The Python sibling of
-[near-kit](https://github.com/r-near/near-kit) for TypeScript.
+async, post-quantum keys, and the full nearcore 2.15 action set (global
+contracts, gas keys, deterministic & universal accounts, external calls). The
+Python sibling of [near-kit](https://github.com/r-near/near-kit) for TypeScript.
 
 ## Install
 
@@ -162,7 +162,7 @@ Every error derives from `NearError` with a stable `.code` and a
 Run NEAR like you'd run postgres in CI:
 
 ```bash
-docker run -d -p 3030:3030 nearprotocol/sandbox:2.13.4
+docker run -d -p 3030:3030 nearprotocol/sandbox:2.15.1
 ```
 
 The sandbox root account's key is deterministic (derived from the image's
@@ -181,7 +181,7 @@ GitHub Actions:
 ```yaml
 services:
   near-sandbox:
-    image: nearprotocol/sandbox:2.13.4
+    image: nearprotocol/sandbox:2.15.1
     ports: ["3030:3030"]
 ```
 
@@ -209,6 +209,8 @@ def test_my_app(sandbox_near):
 User signs, relayer pays gas:
 
 ```python
+from near import encode_signed_delegate, function_call
+
 # User side — no gas spent:
 signed = client.sign_delegate("app.near", actions=[function_call("claim", {})])
 payload = encode_signed_delegate(signed)          # base64, POST it to your relayer
@@ -217,8 +219,8 @@ payload = encode_signed_delegate(signed)          # base64, POST it to your rela
 relayer.send_delegate(payload)
 ```
 
-nearcore 2.13's `DelegateV2` (NEP-611, the gas-key flavour of delegate
-actions) is deliberately not modeled while the feature is reworked upstream.
+`DelegateV2` (NEP-611) was removed in nearcore 2.15 (protocol v87) and is not
+modeled.
 
 ## Global contracts
 
@@ -245,8 +247,7 @@ client.contract_code("app.alice.near")                # the code an account runs
 ## Gas keys
 
 A gas key is an access key with its own prepaid balance for gas and several
-independent nonce lanes, so one key can keep many transactions in flight
-(nearcore 2.13):
+independent nonce lanes, so one key can keep many transactions in flight:
 
 ```python
 from near import add_gas_key, transfer_to_gas_key, withdraw_from_gas_key
@@ -286,29 +287,75 @@ client.send_transaction(account_id, actions=[action])
 
 The seed map is encoded canonically (keys sorted bytewise, as nearcore's
 `BTreeMap`) and the node re-derives the ID, so a mismatch is rejected instead
-of creating a stray account. nearcore master's `UniversalStateInit`
-(unreleased) is not modeled yet.
+of creating a stray account.
+
+## Universal accounts (NEP-655)
+
+`0u` universal accounts generalize deterministic accounts to support optional
+global contracts, initial storage, and full-access key handles (including
+key-only and post-quantum `ml-dsa-65-hash:` accounts) with self-bootstrapping:
+
+```python
+from near import (
+    KeyPairSigner,
+    derive_universal_account_id,
+    generate_key,
+    universal_state_init,
+)
+
+# Key-only universal account (Ed25519 or ML-DSA-65):
+key = generate_key("ml-dsa-65")
+account_id = derive_universal_account_id(key)          # "0u" + 52 Crockford base32 chars
+
+# After funding account_id, self-bootstrap using bootstrap_nonce + 1 automatically:
+as_ua = client.with_signer(KeyPairSigner(account_id, key))
+as_ua.send_transaction(account_id, actions=[universal_state_init(access_keys=[key])])
+
+# Counterfactual view call before the account is initialized on chain:
+action = universal_state_init(
+    account_id="publisher.near",
+    data={b"owner": b"alice.near"},
+    access_keys=[key],
+)
+client.view(derive_universal_account_id(action.state_init), "get_owner", state_init=action.state_init)
+```
+
+## External calls (NEP-667)
+
+Submit an unsigned `__external_call` payload directly (no signer required):
+
+```python
+from near import ExternalCall
+
+call = ExternalCall("app.near", b'{"action":"ping"}')
+result = client.send_external_call(call)
+```
 
 ## Message signing (NEP-413)
 
-Off-chain auth ("login with NEAR"):
+Off-chain auth ("login with NEAR") for both Ed25519 and ML-DSA-65 keys:
 
 ```python
-signed = client.sign_message("Login to MyApp", recipient="myapp.com")
+from near import generate_nonce, verify_message
+
+nonce = generate_nonce()
+signed = client.sign_message("Login to MyApp", recipient="myapp.com", nonce=nonce)
 
 # Server side:
-from near import verify_message
 verify_message(signed, "Login to MyApp", "myapp.com", nonce)
 ```
 
 ## Post-quantum keys
 
-ML-DSA-65 (FIPS 204) keys work everywhere ed25519 keys do:
+ML-DSA-65 (FIPS 204) keys work across transactions, NEP-649 seed phrases,
+NEP-413 message signing, and NEP-655 universal accounts:
 
 ```python
-from near import MlDsa65KeyPair
+from near import generate_key, generate_seed_phrase, key_from_seed_phrase, add_full_access_key
 
-pq = MlDsa65KeyPair.generate()
+phrase = generate_seed_phrase(key_type="ml-dsa-65")          # 24 words (NEP-649)
+pq = key_from_seed_phrase(phrase, key_type="ml-dsa-65")
+ephemeral = generate_key("ml-dsa-65")
 client.send_transaction(account_id, actions=[add_full_access_key(pq.public_key)])
 ```
 

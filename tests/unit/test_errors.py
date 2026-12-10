@@ -13,6 +13,7 @@ from near.errors import (
     RpcError,
     SignerRequiredError,
     TransactionExpiredError,
+    UninitializedAccountError,
     UnitParseError,
 )
 
@@ -46,6 +47,14 @@ class TestErrorAttributes:
         assert err.code == "ACCOUNT_NOT_FOUND"
         assert err.account_id == "ghost.near"
         assert "ghost.near" in str(err)
+
+    def test_uninitialized_account(self):
+        err = UninitializedAccountError("0u" + "0" * 52, data={"cause": "UNINITIALIZED_ACCOUNT"})
+        assert err.code == "UNINITIALIZED_ACCOUNT"
+        assert err.account_id == "0u" + "0" * 52
+        assert err.retryable is False
+        assert "not initialized" in str(err)
+        assert err.data == {"cause": "UNINITIALIZED_ACCOUNT"}
 
     def test_access_key_not_found(self):
         err = AccessKeyNotFoundError("alice.near", "ed25519:abc")
@@ -116,6 +125,7 @@ class TestErrorHierarchy:
             InvalidAccountIdError("BAD"),
             InvalidKeyError("k"),
             SignerRequiredError(),
+            UninitializedAccountError("0u" + "0" * 52),
             UnitParseError("u"),
         ):
             assert isinstance(err, NearError)

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from .client import Near
     from .testing import SandboxHandle
 
-SANDBOX_IMAGE = "nearprotocol/sandbox:2.13.4"
+SANDBOX_IMAGE = "nearprotocol/sandbox:2.15.1"
 LOCAL_SANDBOX_URL = "http://localhost:3030"
 _READY_TIMEOUT = 90.0
 # pick_free_port() races anything else grabbing ports between the probe and
@@ -112,7 +112,7 @@ def _reachable(url: str) -> bool:
     import httpx
 
     try:
-        response = httpx.get(f"{url}/status", timeout=2.0)
+        response = httpx.get(f"{url.rstrip('/')}/status", timeout=2.0)
         if response.status_code != 200:
             return False
         payload = response.json()

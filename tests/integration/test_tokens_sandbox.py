@@ -160,7 +160,8 @@ class TestNonFungibleToken:
 
         metadata = near.nft_metadata(nft)
         assert metadata["spec"] == "nft-1.0.0"
-        assert near.nft_metadata(nft) is metadata  # cached
+        metadata["name"] = "mutated"  # callers get a copy; the cache is untouched
+        assert near.nft_metadata(nft)["name"] != "mutated"
 
         owned = near.nft_tokens_for_owner(nft)  # defaults to the signer
         assert any(t["token_id"] == token_id for t in owned)
@@ -190,7 +191,7 @@ class TestAsyncTokens:
     async def test_nft_views_mirror_sync(self, anear, nft):
         metadata = await anear.nft_metadata(nft)
         assert metadata["spec"] == "nft-1.0.0"
-        assert await anear.nft_metadata(nft) is metadata  # second read hits the cache
+        assert await anear.nft_metadata(nft) == metadata  # second read hits the cache
         assert await anear.nft_token(nft, "no-such-token") is None
 
     async def test_ft_register_shortcuts_mirror_sync(self, anear, near, ft, unique_id):
