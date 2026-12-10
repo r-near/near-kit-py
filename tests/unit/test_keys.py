@@ -6,21 +6,20 @@ import pytest
 
 from near.errors import InvalidAccountIdError, InvalidKeyError
 from near.keys import (
-    ML_DSA_65_HANDLE_DOMAIN,
+    _ML_DSA_65_HANDLE_DOMAIN,
     Ed25519KeyPair,
     KeyPairSigner,
     KeyType,
     MlDsa65KeyPair,
     PublicKey,
+    _ml_dsa_65_public_key_hash,
     _slip10_derive,
-    _slip10_derive_node,
     generate_key,
     generate_seed_phrase,
     is_valid_account_id,
     key_from_seed_phrase,
     key_from_test_seed,
     load_credentials,
-    ml_dsa_65_public_key_hash,
     parse_key,
     validate_account_id,
 )
@@ -165,8 +164,8 @@ class TestPublicKey:
         zero_pk = PublicKey(KeyType.ML_DSA_65, bytes(1952))
         assert zero_pk.handle == "ml-dsa-65-hash:GsDTSpXDhiutJazktZEpKNQZit7U91LskL2Fq541u8PJ"
         assert (
-            ml_dsa_65_public_key_hash(bytes(1952))
-            == hashlib.sha3_256(ML_DSA_65_HANDLE_DOMAIN + bytes(1952)).digest()
+            _ml_dsa_65_public_key_hash(bytes(1952))
+            == hashlib.sha3_256(_ML_DSA_65_HANDLE_DOMAIN + bytes(1952)).digest()
         )
 
         kp = MlDsa65KeyPair(bytes([3] * 32))
@@ -174,7 +173,7 @@ class TestPublicKey:
 
     def test_ml_dsa_65_public_key_hash_rejects_wrong_length(self):
         with pytest.raises(InvalidKeyError, match="1952 bytes"):
-            ml_dsa_65_public_key_hash(bytes(32))
+            _ml_dsa_65_public_key_hash(bytes(32))
 
 
 class TestMlDsa65:
@@ -367,9 +366,8 @@ class TestSeedPhrases:
         self, seed_hex, path, expected_chain_hex, expected_pk_sha256
     ):
         seed = bytes.fromhex(seed_hex)
-        derived_seed, chain_code = _slip10_derive_node(path, seed, salt=b"ML-DSA-65 seed")
+        derived_seed, chain_code = _slip10_derive(path, seed, salt=b"ML-DSA-65 seed")
         assert chain_code.hex() == expected_chain_hex
-        assert _slip10_derive(path, seed, salt=b"ML-DSA-65 seed") == derived_seed
         kp = MlDsa65KeyPair(derived_seed)
         assert hashlib.sha256(kp.public_key.data).hexdigest() == expected_pk_sha256
 

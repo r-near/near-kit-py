@@ -31,13 +31,11 @@ from .errors import InvalidAccountIdError, InvalidKeyError
 
 __all__ = [
     "ED25519_PREFIX",
-    "ML_DSA_65_HANDLE_DOMAIN",
     "ML_DSA_65_HASH_PREFIX",
     "ML_DSA_65_PREFIX",
     "Ed25519KeyPair",
     "KeyPairSigner",
     "KeyType",
-    "KeyTypeName",
     "MlDsa65KeyPair",
     "PublicKey",
     "Signer",
@@ -46,7 +44,6 @@ __all__ = [
     "is_valid_account_id",
     "key_from_seed_phrase",
     "load_credentials",
-    "ml_dsa_65_public_key_hash",
     "parse_key",
     "validate_account_id",
 ]
@@ -55,7 +52,7 @@ ED25519_PREFIX = "ed25519:"
 SECP256K1_PREFIX = "secp256k1:"
 ML_DSA_65_PREFIX = "ml-dsa-65:"
 ML_DSA_65_HASH_PREFIX = "ml-dsa-65-hash:"
-ML_DSA_65_HANDLE_DOMAIN = b"near:ml-dsa-65-pubkey-hash:v1"
+_ML_DSA_65_HANDLE_DOMAIN = b"near:ml-dsa-65-pubkey-hash:v1"
 
 ML_DSA_65_SEED_LENGTH = 32
 ML_DSA_65_PUBLIC_KEY_LENGTH = 1952
@@ -63,7 +60,7 @@ ML_DSA_65_PUBLIC_KEY_LENGTH = 1952
 # pyca/cryptography can only import the 32-byte seed form.
 ML_DSA_65_EXPANDED_SECRET_LENGTH = 4032
 
-KeyTypeName = Literal["ed25519", "ml-dsa-65"]
+_KeyTypeName = Literal["ed25519", "ml-dsa-65"]
 
 _ACCOUNT_ID_RE = re.compile(r"(([a-z0-9]+[-_])*[a-z0-9]+\.)*([a-z0-9]+[-_])*[a-z0-9]+")
 
@@ -89,13 +86,13 @@ _PUBLIC_KEY_LENGTHS: dict[KeyType, int] = {
 }
 
 
-def ml_dsa_65_public_key_hash(data: bytes) -> bytes:
+def _ml_dsa_65_public_key_hash(data: bytes) -> bytes:
     """Compute the 32-byte SHA3-256 handle hash for raw ML-DSA-65 public key bytes."""
     if len(data) != ML_DSA_65_PUBLIC_KEY_LENGTH:
         raise InvalidKeyError(
             f"ml-dsa-65 public key must be {ML_DSA_65_PUBLIC_KEY_LENGTH} bytes, got {len(data)}"
         )
-    return hashlib.sha3_256(ML_DSA_65_HANDLE_DOMAIN + data).digest()
+    return hashlib.sha3_256(_ML_DSA_65_HANDLE_DOMAIN + data).digest()
 
 
 @dataclass(frozen=True)
@@ -128,7 +125,7 @@ class PublicKey:
         if self.key_type == KeyType.ML_DSA_65:
             return (
                 ML_DSA_65_HASH_PREFIX
-                + base58.b58encode(ml_dsa_65_public_key_hash(self.data)).decode()
+                + base58.b58encode(_ml_dsa_65_public_key_hash(self.data)).decode()
             )
         return str(self)
 
@@ -302,7 +299,7 @@ def parse_key(key_string: str) -> KeyPair:
     raise InvalidKeyError(f"Unsupported key type: {key_string!r}")
 
 
-def _resolve_key_type(key_type: KeyTypeName | KeyType) -> KeyType:
+def _resolve_key_type(key_type: _KeyTypeName | KeyType) -> KeyType:
     if key_type == "ed25519" or key_type is KeyType.ED25519:
         return KeyType.ED25519
     if key_type == "ml-dsa-65" or key_type is KeyType.ML_DSA_65:
@@ -322,7 +319,7 @@ def generate_key(
 ) -> MlDsa65KeyPair: ...
 
 
-def generate_key(key_type: KeyTypeName | KeyType = "ed25519") -> KeyPair:
+def generate_key(key_type: _KeyTypeName | KeyType = "ed25519") -> KeyPair:
     """Generate a new random key pair (``"ed25519"`` or ``"ml-dsa-65"``)."""
     resolved = _resolve_key_type(key_type)
     if resolved is KeyType.ML_DSA_65:
@@ -348,7 +345,7 @@ _SLIP10_SALTS: dict[KeyType, bytes] = {
 def generate_seed_phrase(
     word_count: int | None = None,
     *,
-    key_type: KeyTypeName | KeyType = "ed25519",
+    key_type: _KeyTypeName | KeyType = "ed25519",
 ) -> str:
     """Generate a BIP-39 seed phrase.
 
@@ -394,7 +391,7 @@ def key_from_seed_phrase(
     phrase: str,
     path: str = _NEAR_HD_PATH,
     *,
-    key_type: KeyTypeName | KeyType = "ed25519",
+    key_type: _KeyTypeName | KeyType = "ed25519",
 ) -> KeyPair:
     """Derive a key pair from a BIP-39 seed phrase via SLIP-0010 (NEP-649)."""
     resolved = _resolve_key_type(key_type)
@@ -402,13 +399,13 @@ def key_from_seed_phrase(
     if not Mnemonic("english").check(normalized):
         raise InvalidKeyError("Invalid BIP-39 seed phrase")
     seed = Mnemonic.to_seed(normalized, passphrase="")
-    derived = _slip10_derive(path, seed, salt=_SLIP10_SALTS[resolved])
+    derived, _ = _slip10_derive(path, seed, salt=_SLIP10_SALTS[resolved])
     if resolved is KeyType.ML_DSA_65:
         return MlDsa65KeyPair(derived)
     return Ed25519KeyPair(derived)
 
 
-def _slip10_derive_node(
+def _slip10_derive(
     path: str,
     seed: bytes,
     *,
@@ -430,16 +427,6 @@ def _slip10_derive_node(
         digest = hmac.new(chain, data, hashlib.sha512).digest()
         key, chain = digest[:32], digest[32:]
     return key, chain
-
-
-def _slip10_derive(
-    path: str,
-    seed: bytes,
-    *,
-    salt: bytes = b"ed25519 seed",
-) -> bytes:
-    """SLIP-0010 hardened derivation returning the 32-byte key/seed."""
-    return _slip10_derive_node(path, seed, salt=salt)[0]
 
 
 # ---------------------------------------------------------------------------

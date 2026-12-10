@@ -526,6 +526,15 @@ class TestExternalCall:
         with pytest.raises(ValueError, match="Malformed ExternalCall"):
             ExternalCall.from_base64(bad_b64)
 
+    def test_rejects_invalid_contract_id(self):
+        from near import InvalidAccountIdError
+
+        with pytest.raises(InvalidAccountIdError):
+            ExternalCall("Not A Valid Id!", b"")
+        bad_raw = b"\xff\x00" + (5).to_bytes(4, "little") + b"UPPER" + bytes(4) + b"\x00"
+        with pytest.raises(InvalidAccountIdError):
+            ExternalCall.from_bytes(bad_raw)
+
 
 # ---------------------------------------------------------------------------
 # Cross-language golden vectors, generated with near-kit-ts (src/core/schema.ts,

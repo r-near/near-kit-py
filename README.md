@@ -298,7 +298,6 @@ key-only and post-quantum `ml-dsa-65-hash:` accounts) with self-bootstrapping:
 ```python
 from near import (
     KeyPairSigner,
-    UniversalStateInit,
     derive_universal_account_id,
     generate_key,
     universal_state_init,
@@ -313,12 +312,12 @@ as_ua = client.with_signer(KeyPairSigner(account_id, key))
 as_ua.send_transaction(account_id, actions=[universal_state_init(access_keys=[key])])
 
 # Counterfactual view call before the account is initialized on chain:
-state = UniversalStateInit(
-    code=...,
+action = universal_state_init(
+    account_id="publisher.near",
     data={b"owner": b"alice.near"},
     access_keys=[key],
 )
-client.view(derive_universal_account_id(state), "get_owner", state_init=state)
+client.view(derive_universal_account_id(action.state_init), "get_owner", state_init=action.state_init)
 ```
 
 ## External calls (NEP-667)

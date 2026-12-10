@@ -73,12 +73,10 @@ from .keys import (
 from .models import AccessKeyView, AccountView, ContractCode, KeyInfo, TransactionResult
 from .nep413 import SignedMessage, generate_nonce, verify_message
 from .state_init import (
-    decode_universal_state_init,
     derive_deterministic_account_id,
     derive_universal_account_id,
     is_deterministic_account_id,
     is_universal_account_id,
-    public_key_handle,
 )
 from .tokens import FTMetadata, TokenAmount
 from .units import DEFAULT_GAS, MAX_GAS, ONE_YOCTO, ZERO, Amount, Gas
@@ -177,7 +175,6 @@ __all__ = [
     "balance",
     "create_account",
     "decode_signed_delegate",
-    "decode_universal_state_init",
     "delete_account",
     "delete_key",
     "deploy_contract",
@@ -194,7 +191,6 @@ __all__ = [
     "is_valid_account_id",
     "key_from_seed_phrase",
     "parse_key",
-    "public_key_handle",
     "publish_contract",
     "sign_delegate_action",
     "stake",

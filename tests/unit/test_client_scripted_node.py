@@ -26,6 +26,7 @@ from near import (
     InvalidNonceError,
     MlDsa65KeyPair,
     Near,
+    RpcError,
     TransactionExpiredError,
     UniversalStateInit,
     derive_universal_account_id,
@@ -344,7 +345,7 @@ class TestUniversalBootstrap:
         return KeyPairSigner(ua_id, kp), universal_state_init(access_keys=[kp])
 
     @pytest.mark.parametrize("use_pq", [False, True])
-    def test_sync_bootstrap_and_cache_sync_on_success(self, rpc_server, use_pq):
+    def test_sync_bootstrap_and_followup_fetch(self, rpc_server, use_pq):
         kp = MlDsa65KeyPair(bytes([3] * 32)) if use_pq else generate_key()
         signer, action = self._ua_signer(kp)
         initialized = {"done": False}
@@ -366,13 +367,13 @@ class TestUniversalBootstrap:
         with Near(rpc_url=url, signer=signer, retries=0) as client:
             res = client.send_transaction(signer.account_id, [action])
             assert res.transaction_hash == "boot_tx"
-            # Subsequent tx uses synced cache (102) without re-querying.
+            # Bootstrap leaves the nonce cache clean; follow-up fetches the installed key nonce.
             client.send_transaction("bob.sandbox", [transfer("1 yocto")])
 
         sent_nonces = [_sent_nonce(p) for m, p in seen if m == "send_tx"]
         assert sent_nonces == [101, 102]
         query_types = [p["request_type"] for m, p in seen if m == "query"]
-        assert query_types == ["view_access_key", "view_account"]
+        assert query_types == ["view_account", "view_access_key"]
 
     async def test_async_bootstrap_retries_invalid_nonce_without_poisoning_cache(self, rpc_server):
         signer, action = self._ua_signer()
@@ -397,18 +398,63 @@ class TestUniversalBootstrap:
         async with AsyncNear(rpc_url=url, signer=signer, retries=0) as client:
             res = await client.send_transaction(signer.account_id, [action])
             assert res.transaction_hash == "boot_ok"
-            # Cache was synced to 201 (not poisoned by 999 from the failed bootstrap attempt).
+            # Bootstrap must not poison the nonce cache (installed keys start at h * 1e6 - 1).
             key = f"{signer.account_id}:{signer.public_key}"
-            assert client._nonces.reserve(key, None) == 202
+            assert not client._nonces.has(key)
 
         assert [_sent_nonce(p) for m, p in seen if m == "send_tx"] == [101, 201]
 
-    def test_already_initialized_universal_account_skips_view_account(self, rpc_server):
+    def test_first_send_after_bootstrap_does_not_burn_invalid_nonce(self, rpc_server):
+        signer, action = self._ua_signer()
+        state = {"initialized": False, "nonce": 9_000_000}
+
+        def reply(method: str, params: dict) -> dict:
+            if method == "block":
+                return BLOCK
+            if method == "query" and params["request_type"] == "view_account":
+                if not state["initialized"]:
+                    return _uninitialized_account(bootstrap_nonce=7_000_000)
+                return {
+                    "result": {
+                        "amount": "1",
+                        "locked": "0",
+                        "code_hash": "1" * 32,
+                        "storage_usage": 0,
+                    }
+                }
+            if method == "query":
+                assert state["initialized"]
+                return _access_key(state["nonce"])
+            nonce = _sent_nonce(params)
+            if not state["initialized"]:
+                assert nonce == 7_000_001
+                state["initialized"] = True
+                return _sent("boot")
+            assert nonce == 9_000_001
+            state["nonce"] = nonce
+            return _sent("followup")
+
+        url, seen = rpc_server(reply)
+        with Near(rpc_url=url, signer=signer, retries=0) as client:
+            client.send_transaction(signer.account_id, [action])
+            client.send_transaction("bob.sandbox", [transfer("1 yocto")])
+        assert [_sent_nonce(p) for m, p in seen if m == "send_tx"] == [7_000_001, 9_000_001]
+
+    def test_already_initialized_universal_account_uses_access_key(self, rpc_server):
         signer, action = self._ua_signer()
 
         def reply(method: str, params: dict) -> dict:
             if method == "block":
                 return BLOCK
+            if method == "query" and params["request_type"] == "view_account":
+                return {
+                    "result": {
+                        "amount": "1",
+                        "locked": "0",
+                        "code_hash": "1" * 32,
+                        "storage_usage": 0,
+                    }
+                }
             if method == "query":
                 assert params["request_type"] == "view_access_key"
                 return _access_key(50)
@@ -422,19 +468,26 @@ class TestUniversalBootstrap:
 
     def test_bootstrap_switches_to_access_key_if_initialized_between_retries(self, rpc_server):
         signer, action = self._ua_signer()
-        ak_calls = {"n": 0}
+        acct_calls = {"n": 0}
         send_calls = {"n": 0}
 
         def reply(method: str, params: dict) -> dict:
             if method == "block":
                 return BLOCK
+            if method == "query" and params["request_type"] == "view_account":
+                acct_calls["n"] += 1
+                if acct_calls["n"] == 1:
+                    return _uninitialized_account(bootstrap_nonce=100)
+                return {
+                    "result": {
+                        "amount": "1",
+                        "locked": "0",
+                        "code_hash": "1" * 32,
+                        "storage_usage": 0,
+                    }
+                }
             if method == "query":
-                if params["request_type"] == "view_access_key":
-                    ak_calls["n"] += 1
-                    if ak_calls["n"] == 1:
-                        return _uninitialized_error(signer.account_id)
-                    return _access_key(300)
-                return _uninitialized_account(bootstrap_nonce=100)
+                return _access_key(300)
             send_calls["n"] += 1
             if send_calls["n"] == 1:
                 return _invalid_nonce(300)
@@ -541,8 +594,31 @@ class TestExternalCallsAndViewStateInit:
             with pytest.raises(ContractPanicError, match="MalformedUniversalStateInit"):
                 await client.send_external_call(call)
             # wait_until="NONE" skips raise_for_execution_failure.
-            raw_res = await client.send_external_call(call.to_bytes(), wait_until="NONE")
+            raw_res = await client.send_external_call(call, wait_until="NONE")
             assert raw_res.transaction_hash == "eccFail"
+            with pytest.raises(TypeError, match="ExternalCall"):
+                await client.send_external_call(call.to_bytes())  # type: ignore[arg-type]
+
+    async def test_send_external_call_never_auto_retries_on_timeout(self, scripted_node):
+        timeout_err = {
+            "error": {
+                "name": "HANDLER_ERROR",
+                "cause": {"name": "TIMEOUT_ERROR", "info": {}},
+                "code": -32000,
+                "message": "Timeout",
+            }
+        }
+        url, seen = scripted_node({"send_tx": [timeout_err]})
+        call = ExternalCall("app.sandbox", b"ping")
+        with Near(rpc_url=url, retries=4) as client:
+            client._transport.retry_initial_delay = 0.0
+            with pytest.raises(RpcError):
+                client.send_external_call(call)
+        async with AsyncNear(rpc_url=url, retries=4) as client:
+            client._transport.retry_initial_delay = 0.0
+            with pytest.raises(RpcError):
+                await client.send_external_call(call)
+        assert [m for m, _ in seen if m == "send_tx"] == ["send_tx", "send_tx"]
 
     async def test_view_with_state_init_sync_async_and_module(self, scripted_node):
         view_reply = {"result": {"result": list(b'{"ok":true}'), "logs": []}}

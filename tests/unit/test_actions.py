@@ -12,7 +12,6 @@ from near.actions import (
     use_global_contract,
     withdraw_from_gas_key,
 )
-from near.state_init import decode_universal_state_init
 from near.wire import AccessKeyPermission, GlobalContractDeployMode, GlobalContractIdentifier
 
 
@@ -143,7 +142,7 @@ class TestUniversalStateInitAction:
         pq = MlDsa65KeyPair(bytes([3] * 32))
         action = universal_state_init(access_keys=[pq, ed])
         assert action.deposit == 0
-        decoded = decode_universal_state_init(action.state_init)
+        decoded = UniversalStateInit.from_borsh(action.state_init)
         assert decoded.code is None
         assert decoded.data == []
         assert len(decoded.access_keys) == 2
@@ -155,7 +154,7 @@ class TestUniversalStateInitAction:
             deposit="0.5 NEAR",
         )
         assert action.deposit == 5 * 10**23
-        decoded = decode_universal_state_init(action.state_init)
+        decoded = UniversalStateInit.from_borsh(action.state_init)
         assert isinstance(decoded.code, GlobalContractIdentifier.AccountId)
         assert decoded.code.account_id == "publisher.near"
         assert decoded.data == [(b"a", b"1"), (b"b", b"2")]

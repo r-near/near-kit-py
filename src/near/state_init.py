@@ -16,21 +16,16 @@ from Crypto.Hash import keccak
 
 from .keys import Ed25519KeyPair, KeyPair, MlDsa65KeyPair, PublicKey
 from .wire import (
-    AnyPublicKeyHandle,
     DeterministicAccountStateInit,
     UniversalStateInit,
-    decode_universal_state_init,
-    format_public_key_handle,
     to_wire_public_key_handle,
 )
 
 __all__ = [
-    "decode_universal_state_init",
     "derive_deterministic_account_id",
     "derive_universal_account_id",
     "is_deterministic_account_id",
     "is_universal_account_id",
-    "public_key_handle",
 ]
 
 _DETERMINISTIC_ID_RE = re.compile(r"0s[0-9a-f]{40}")
@@ -74,16 +69,6 @@ def derive_deterministic_account_id(state_init: DeterministicAccountStateInit) -
 def is_deterministic_account_id(account_id: str) -> bool:
     """Whether ``account_id`` has the NEP-616 shape (``0s`` + 40 lowercase hex digits)."""
     return _DETERMINISTIC_ID_RE.fullmatch(account_id) is not None
-
-
-def public_key_handle(key: str | PublicKey | KeyPair | AnyPublicKeyHandle) -> str:
-    """Return the canonical on-trie public key handle string.
-
-    Ed25519 and Secp256k1 keys return ``ed25519:...`` / ``secp256k1:...``;
-    ML-DSA-65 keys are hashed with ``SHA3-256(b"near:ml-dsa-65-pubkey-hash:v1" + pk)``
-    to ``ml-dsa-65-hash:...``.
-    """
-    return format_public_key_handle(to_wire_public_key_handle(key))
 
 
 def derive_universal_account_id(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64 as b64
-import binascii
 import json
 import os
 import threading
@@ -22,14 +21,12 @@ from .wire import (
     AnyTransaction,
     AnyTransactionNonce,
     DeterministicAccountStateInit,
-    ExternalCall,
     GlobalContractIdentifier,
     NonceMode,
     Transaction,
     TransactionNonce,
     TransactionV1,
     UniversalStateInit,
-    decode_universal_state_init,
     to_global_contract_identifier,
     to_wire_public_key,
     to_wire_public_key_handle,
@@ -229,26 +226,25 @@ def lane_nonce(nonces: list[int], gas_key_index: int, account_id: str, public_ke
     return nonces[gas_key_index]
 
 
+def _validate_uint(value: int | None, bits: int, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    limit = (1 << bits) - 1
+    if not 0 <= value <= limit:
+        raise ValueError(f"{name} must be in 0..={limit}, got {value}")
+    return value
+
+
 def validate_gas_key_index(gas_key_index: int | None) -> int | None:
     """A gas-key lane index must be a u16 (the lane count itself is checked on fetch)."""
-    if gas_key_index is None:
-        return None
-    if isinstance(gas_key_index, bool) or not isinstance(gas_key_index, int):
-        raise TypeError(f"gas_key_index must be an int, got {type(gas_key_index).__name__}")
-    if not 0 <= gas_key_index <= 0xFFFF:
-        raise ValueError(f"gas_key_index must be in 0..=65535, got {gas_key_index}")
-    return gas_key_index
+    return _validate_uint(gas_key_index, 16, "gas_key_index")
 
 
 def validate_nonce(nonce: int | None) -> int | None:
     """Validate an explicit transaction nonce (must be a u64)."""
-    if nonce is None:
-        return None
-    if isinstance(nonce, bool) or not isinstance(nonce, int):
-        raise TypeError(f"nonce must be an int, got {type(nonce).__name__}")
-    if not 0 <= nonce < (1 << 64):
-        raise ValueError(f"nonce must be in 0..=2^64-1, got {nonce}")
-    return nonce
+    return _validate_uint(nonce, 64, "nonce")
 
 
 def is_universal_bootstrap(signer: Signer, receiver_id: str, actions: Sequence[AnyAction]) -> bool:
@@ -270,29 +266,12 @@ def is_universal_bootstrap(signer: Signer, receiver_id: str, actions: Sequence[A
         if derive_universal_account_id(action.state_init) != signer.account_id:
             continue
         try:
-            decoded = decode_universal_state_init(action.state_init, strict=False)
+            decoded = UniversalStateInit.from_borsh(action.state_init)
         except ValueError:
             continue
         if signer_handle in decoded.access_keys:
             return True
     return False
-
-
-def encode_external_call_base64(call: ExternalCall | bytes | str) -> str:
-    """Encode an :class:`~near.wire.ExternalCall`, raw bytes, or base64 string for ``send_tx``."""
-    if isinstance(call, ExternalCall):
-        return call.to_base64()
-    if isinstance(call, (bytes, bytearray, memoryview)):
-        return b64.b64encode(bytes(call)).decode()
-    if isinstance(call, str):
-        if not call:
-            raise ValueError("external_call_base64 cannot be empty")
-        try:
-            b64.b64decode(call, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("external call string must be valid base64") from exc
-        return call
-    raise TypeError(f"call must be ExternalCall, bytes, or str, got {type(call).__name__}")
 
 
 def transaction_nonce(nonce: int, gas_key_index: int | None) -> AnyTransactionNonce:

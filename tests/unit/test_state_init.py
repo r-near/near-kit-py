@@ -11,20 +11,19 @@ from near import (
     MlDsa65KeyPair,
     PublicKey,
     UniversalStateInit,
-    decode_universal_state_init,
     derive_deterministic_account_id,
     derive_universal_account_id,
     deterministic_state_init,
     generate_key,
     is_deterministic_account_id,
     is_universal_account_id,
-    public_key_handle,
 )
 from near.state_init import _crockford_b32, _keccak256
 from near.wire import (
     DeterministicAccountStateInit,
     GlobalContractIdentifier,
     PublicKeyHandleWire,
+    format_public_key_handle,
     to_wire_public_key_handle,
 )
 
@@ -171,6 +170,19 @@ class TestCanonicalMap:
         with pytest.raises(Exception, match="version"):
             DeterministicAccountStateInit.from_borsh(b"\x01" + state_init.to_borsh()[1:])
 
+    def test_non_canonical_unsorted_bytes_rejected_on_decode(self):
+        unsorted = (
+            b"\x00\x01"
+            + _bytes(b"p.near")
+            + _u32(2)
+            + _bytes(b"b")
+            + _bytes(b"2")
+            + _bytes(b"a")
+            + _bytes(b"1")
+        )
+        with pytest.raises(ValueError, match="Non-canonical"):
+            DeterministicAccountStateInit.from_borsh(unsorted)
+
 
 class TestIsDeterministicAccountId:
     @pytest.mark.parametrize(
@@ -232,34 +244,34 @@ class TestCrockfordBase32:
 class TestPublicKeyHandles:
     def test_ml_dsa_65_golden_handles(self):
         zero_pk = PublicKey(KeyType.ML_DSA_65, bytes(1952))
+        assert zero_pk.handle == "ml-dsa-65-hash:GsDTSpXDhiutJazktZEpKNQZit7U91LskL2Fq541u8PJ"
         assert (
-            public_key_handle(zero_pk)
-            == "ml-dsa-65-hash:GsDTSpXDhiutJazktZEpKNQZit7U91LskL2Fq541u8PJ"
-        )
-        assert (
-            public_key_handle(str(zero_pk))
+            format_public_key_handle(to_wire_public_key_handle(str(zero_pk)))
             == "ml-dsa-65-hash:GsDTSpXDhiutJazktZEpKNQZit7U91LskL2Fq541u8PJ"
         )
         seeded = MlDsa65KeyPair(bytes([3] * 32))
         assert (
-            public_key_handle(seeded)
+            seeded.public_key.handle
             == "ml-dsa-65-hash:6n71rb79cVYLRLZP1EPw6XrU9zTXknEJgurpH54pNhba"
         )
         assert (
-            public_key_handle(seeded.public_key)
+            format_public_key_handle(to_wire_public_key_handle(seeded))
             == "ml-dsa-65-hash:6n71rb79cVYLRLZP1EPw6XrU9zTXknEJgurpH54pNhba"
         )
 
     def test_ed25519_secp256k1_and_handle_passthrough(self):
         ed = generate_key()
-        assert public_key_handle(ed) == str(ed.public_key)
-        assert public_key_handle(ed.public_key) == str(ed.public_key)
-        assert public_key_handle(str(ed.public_key)) == str(ed.public_key)
+        assert ed.public_key.handle == str(ed.public_key)
+        assert format_public_key_handle(to_wire_public_key_handle(ed)) == str(ed.public_key)
+        assert format_public_key_handle(to_wire_public_key_handle(str(ed.public_key))) == str(
+            ed.public_key
+        )
         secp = "secp256k1:" + base58.b58encode(bytes(range(64))).decode()
-        assert public_key_handle(secp) == secp
+        assert format_public_key_handle(to_wire_public_key_handle(secp)) == secp
         h = PublicKeyHandleWire.MlDsa65Hash(data=bytes([0x11] * 32))
         assert to_wire_public_key_handle(h) == h
-        assert public_key_handle(public_key_handle(h)) == public_key_handle(h)
+        formatted = format_public_key_handle(h)
+        assert format_public_key_handle(to_wire_public_key_handle(formatted)) == formatted
 
     @pytest.mark.parametrize(
         "bad",
@@ -288,7 +300,7 @@ class TestUniversalAccountDerivation:
         assert state.to_borsh() == expected_raw
         assert derive_universal_account_id(state) == expected_id
         assert derive_universal_account_id(expected_raw) == expected_id
-        assert derive_universal_account_id(public_key_handle(handle)) == expected_id
+        assert derive_universal_account_id(format_public_key_handle(handle)) == expected_id
 
     def test_nearcore_contract_vector(self):
         state = UniversalStateInit(
@@ -323,7 +335,7 @@ class TestUniversalAccountDerivation:
             by_kp = derive_universal_account_id(kp)
             by_pk = derive_universal_account_id(kp.public_key)
             by_str = derive_universal_account_id(str(kp.public_key))
-            by_handle = derive_universal_account_id(public_key_handle(kp))
+            by_handle = derive_universal_account_id(kp.public_key.handle)
             by_model = derive_universal_account_id(UniversalStateInit(access_keys=[kp]))
             assert by_kp == by_pk == by_str == by_handle == by_model
             assert is_universal_account_id(by_kp)
@@ -387,9 +399,8 @@ class TestUniversalStateInitCanonicalVectors:
     )
     def test_valid_vectors(self, name, raw_hex, expected_id):
         raw = bytes.fromhex(raw_hex)
-        decoded = decode_universal_state_init(raw, strict=True)
+        decoded = UniversalStateInit.from_borsh(raw)
         assert decoded.to_borsh().hex() == raw_hex
-        assert UniversalStateInit.from_borsh(raw) == decoded
         assert derive_universal_account_id(raw) == expected_id
         assert derive_universal_account_id(decoded) == expected_id
         assert is_universal_account_id(expected_id)
@@ -420,18 +431,10 @@ class TestUniversalStateInitCanonicalVectors:
             ),
         ],
     )
-    def test_non_canonical_rejected_in_strict_accepted_in_lenient(self, name, raw_hex):
+    def test_non_canonical_rejected(self, name, raw_hex):
         raw = bytes.fromhex(raw_hex)
         with pytest.raises(ValueError, match="Non-canonical"):
-            decode_universal_state_init(raw, strict=True)
-        lenient = decode_universal_state_init(raw, strict=False)
-        assert lenient.to_borsh() != raw
-        assert decode_universal_state_init(lenient.to_borsh(), strict=True) == lenient
-
-    def test_lenient_duplicate_data_is_last_write_wins(self):
-        raw = bytes.fromhex("000002000000010000006101000000310100000061010000003200000000")
-        decoded = decode_universal_state_init(raw, strict=False)
-        assert decoded.data == [(b"a", b"2")]
+            UniversalStateInit.from_borsh(raw)
 
     @pytest.mark.parametrize(
         ("name", "raw_hex"),
@@ -455,12 +458,10 @@ class TestUniversalStateInitCanonicalVectors:
             ("oversized declared key length", "000001000000ffffffff"),
         ],
     )
-    def test_malformed_rejected_in_both_modes(self, name, raw_hex):
+    def test_malformed_rejected(self, name, raw_hex):
         raw = bytes.fromhex(raw_hex)
         with pytest.raises(ValueError, match="Malformed"):
-            decode_universal_state_init(raw, strict=True)
-        with pytest.raises(ValueError, match="Malformed"):
-            decode_universal_state_init(raw, strict=False)
+            UniversalStateInit.from_borsh(raw)
 
 
 class TestIsUniversalAccountId:

@@ -24,24 +24,20 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 import base58
-from pyborsh import U8, U16, U64, U128, Borsh, BorshEnum, Bytes
-from pydantic import BaseModel, field_validator
+from pyborsh import U8, U16, U64, U128, Borsh, BorshDeserializationError, BorshEnum, Bytes
+from pydantic import BaseModel, ValidationError, field_validator
 
-from .errors import InvalidKeyError
+from .errors import InvalidAccountIdError, InvalidKeyError
 from .keys import (
     ED25519_PREFIX,
     ML_DSA_65_HASH_PREFIX,
-    ML_DSA_65_PREFIX,
-    ML_DSA_65_PUBLIC_KEY_LENGTH,
     SECP256K1_PREFIX,
-    Ed25519KeyPair,
     KeyPair,
     KeyType,
-    MlDsa65KeyPair,
     PublicKey,
     _b58decode,
+    _ml_dsa_65_public_key_hash,
     is_valid_account_id,
-    ml_dsa_65_public_key_hash,
 )
 
 if TYPE_CHECKING:
@@ -117,10 +113,14 @@ _HANDLE_PREFIX_BY_VARIANT: dict[str, str] = {
     "Secp256k1": SECP256K1_PREFIX,
     "MlDsa65Hash": ML_DSA_65_HASH_PREFIX,
 }
-_HANDLE_LENGTH_BY_VARIANT: dict[str, int] = {
-    "Ed25519": 32,
-    "Secp256k1": 64,
-    "MlDsa65Hash": 32,
+_HANDLE_TYPES = (
+    PublicKeyHandleWire.Ed25519,
+    PublicKeyHandleWire.Secp256k1,
+    PublicKeyHandleWire.MlDsa65Hash,
+)
+_HANDLE_WIRE_BY_TYPE = {
+    KeyType.ED25519: PublicKeyHandleWire.Ed25519,
+    KeyType.SECP256K1: PublicKeyHandleWire.Secp256k1,
 }
 
 
@@ -133,68 +133,19 @@ def to_wire_public_key_handle(
     key: str | PublicKey | KeyPair | AnyPublicKeyHandle,
 ) -> AnyPublicKeyHandle:
     """Convert a public key, key pair, string, or handle to a wire ``PublicKeyHandle``."""
-    if isinstance(
-        key,
-        (
-            PublicKeyHandleWire.Ed25519,
-            PublicKeyHandleWire.Secp256k1,
-            PublicKeyHandleWire.MlDsa65Hash,
-        ),
-    ):
-        expected = _HANDLE_LENGTH_BY_VARIANT[key.variant]
-        if len(key.data) != expected:
-            raise InvalidKeyError(
-                f"{key.variant} handle must be {expected} bytes, got {len(key.data)}"
-            )
+    if isinstance(key, _HANDLE_TYPES):
         return key
-    if isinstance(key, (Ed25519KeyPair, MlDsa65KeyPair)):
-        key = key.public_key
-    if isinstance(key, PublicKey):
-        if key.key_type == KeyType.ED25519:
-            if len(key.data) != 32:
-                raise InvalidKeyError(f"ed25519 public key must be 32 bytes, got {len(key.data)}")
-            return PublicKeyHandleWire.Ed25519(data=key.data)
-        if key.key_type == KeyType.SECP256K1:
-            if len(key.data) != 64:
-                raise InvalidKeyError(f"secp256k1 public key must be 64 bytes, got {len(key.data)}")
-            return PublicKeyHandleWire.Secp256k1(data=key.data)
-        if key.key_type == KeyType.ML_DSA_65:
-            if len(key.data) != ML_DSA_65_PUBLIC_KEY_LENGTH:
-                raise InvalidKeyError(
-                    f"ml-dsa-65 public key must be {ML_DSA_65_PUBLIC_KEY_LENGTH} bytes, "
-                    f"got {len(key.data)}"
-                )
-            return PublicKeyHandleWire.MlDsa65Hash(data=ml_dsa_65_public_key_hash(key.data))
-        raise InvalidKeyError(f"Unsupported key type: {key.key_type}")
-    if isinstance(key, str):
-        return _parse_public_key_handle_str(key)
-    raise TypeError(f"Expected public key, key pair, handle, or str, got {type(key).__name__}")
-
-
-def _parse_public_key_handle_str(key: str) -> AnyPublicKeyHandle:
-    if key.startswith(ML_DSA_65_HASH_PREFIX):
+    if isinstance(key, str) and key.startswith(ML_DSA_65_HASH_PREFIX):
         raw = _b58decode(key[len(ML_DSA_65_HASH_PREFIX) :], key)
         if len(raw) != 32:
             raise InvalidKeyError(f"ml-dsa-65-hash handle must be 32 bytes, got {len(raw)}")
         return PublicKeyHandleWire.MlDsa65Hash(data=raw)
-    if key.startswith(ED25519_PREFIX):
-        raw = _b58decode(key[len(ED25519_PREFIX) :], key)
-        if len(raw) != 32:
-            raise InvalidKeyError(f"ed25519 public key must be 32 bytes, got {len(raw)}")
-        return PublicKeyHandleWire.Ed25519(data=raw)
-    if key.startswith(SECP256K1_PREFIX):
-        raw = _b58decode(key[len(SECP256K1_PREFIX) :], key)
-        if len(raw) != 64:
-            raise InvalidKeyError(f"secp256k1 public key must be 64 bytes, got {len(raw)}")
-        return PublicKeyHandleWire.Secp256k1(data=raw)
-    if key.startswith(ML_DSA_65_PREFIX):
-        raw = _b58decode(key[len(ML_DSA_65_PREFIX) :], key)
-        if len(raw) != ML_DSA_65_PUBLIC_KEY_LENGTH:
-            raise InvalidKeyError(
-                f"ml-dsa-65 public key must be {ML_DSA_65_PUBLIC_KEY_LENGTH} bytes, got {len(raw)}"
-            )
-        return PublicKeyHandleWire.MlDsa65Hash(data=ml_dsa_65_public_key_hash(raw))
-    raise InvalidKeyError(f"Unsupported public key handle: {key!r}")
+    pk = PublicKey.parse(key) if isinstance(key, str) else getattr(key, "public_key", key)
+    if not isinstance(pk, PublicKey):
+        raise TypeError(f"Expected public key, key pair, handle, or str, got {type(key).__name__}")
+    if pk.key_type == KeyType.ML_DSA_65:
+        return PublicKeyHandleWire.MlDsa65Hash(data=_ml_dsa_65_public_key_hash(pk.data))
+    return cast("AnyPublicKeyHandle", _HANDLE_WIRE_BY_TYPE[pk.key_type](data=pk.data))
 
 
 def format_public_key_handle(handle: AnyPublicKeyHandle) -> str:
@@ -362,6 +313,33 @@ class DeterministicAccountStateInit(Borsh, BaseModel):
     def _canonical_entries(cls, value: Any) -> list[tuple[bytes, bytes]]:
         return _canonical_state_init_data(value)
 
+    @classmethod
+    def from_borsh(cls, data: bytes) -> Self:
+        obj = super().from_borsh(data)
+        if obj.to_borsh() != data:
+            raise ValueError(
+                "Non-canonical DeterministicAccountStateInit: data keys must be strictly ascending"
+            )
+        return obj
+
+
+class _OptionalCode(BorshEnum):
+    """``Option<GlobalContractIdentifier>`` (pyborsh cannot nest ``| None`` over a BorshEnum)."""
+
+    class Absent(Borsh, BaseModel):
+        variant: Literal["Absent"] = "Absent"
+
+    class Present(Borsh, BaseModel):
+        variant: Literal["Present"] = "Present"
+        code: AnyGlobalContractIdentifier
+
+
+class _UsiWire(Borsh, BaseModel):
+    version: Annotated[Literal[0], U8] = 0
+    code: _OptionalCode.Absent | _OptionalCode.Present = _OptionalCode.Absent()
+    data: list[tuple[bytes, bytes]] = []
+    access_keys: list[AnyPublicKeyHandle] = []
+
 
 class UniversalStateInit(Borsh, BaseModel):
     """NEP-655 universal account initial state: versioned enum (V1 = tag 0).
@@ -407,165 +385,29 @@ class UniversalStateInit(Borsh, BaseModel):
         return unique
 
     def to_borsh(self) -> bytes:
-        """Canonical NEP-655 V1 Borsh encoding.
-
-        Overrides ``Borsh.to_borsh`` because ``pyborsh 1.1.0`` flattens
-        ``AnyGlobalContractIdentifier | None`` into a 3-arm union and does not
-        treat it as ``Option<BorshEnum>``.
-        """
-        parts = [b"\x00"]
-        if self.code is None:
-            parts.append(b"\x00")
-        elif isinstance(self.code, GlobalContractIdentifier.CodeHash):
-            if len(self.code.code_hash) != 32:
-                raise ValueError(f"code_hash must be 32 bytes, got {len(self.code.code_hash)}")
-            parts.extend((b"\x01\x00", self.code.code_hash))
-        else:
-            acct = self.code.account_id.encode("utf-8")
-            parts.extend((b"\x01\x01", len(acct).to_bytes(4, "little"), acct))
-        parts.append(len(self.data).to_bytes(4, "little"))
-        for key, val in self.data:
-            parts.extend((len(key).to_bytes(4, "little"), key, len(val).to_bytes(4, "little"), val))
-        parts.append(len(self.access_keys).to_bytes(4, "little"))
-        for handle in self.access_keys:
-            parts.extend((bytes([_HANDLE_TAG_BY_VARIANT[handle.variant]]), handle.data))
-        return b"".join(parts)
+        """Canonical NEP-655 V1 Borsh encoding."""
+        code: _OptionalCode.Absent | _OptionalCode.Present = (
+            _OptionalCode.Absent() if self.code is None else _OptionalCode.Present(code=self.code)
+        )
+        return _UsiWire(code=code, data=self.data, access_keys=self.access_keys).to_borsh()
 
     @classmethod
-    def from_borsh(cls, data: bytes, *, strict: bool = True) -> Self:
-        """Decode raw NEP-655 V1 Borsh bytes (strict canonicality by default)."""
-        return cast("Self", decode_universal_state_init(data, strict=strict))
-
-
-class _BorshCursor:
-    """Bounds-checked little-endian Borsh byte reader."""
-
-    def __init__(self, buf: bytes, label: str) -> None:
-        self.buf = buf
-        self.pos = 0
-        self.label = label
-
-    @property
-    def remaining(self) -> int:
-        return len(self.buf) - self.pos
-
-    def take(self, count: int) -> bytes:
-        if count < 0 or count > self.remaining:
-            raise ValueError(f"Malformed {self.label}: unexpected end of input")
-        start = self.pos
-        self.pos += count
-        return self.buf[start : self.pos]
-
-    def take_u8(self) -> int:
-        return self.take(1)[0]
-
-    def take_u32(self) -> int:
-        return int.from_bytes(self.take(4), "little")
-
-    def ensure_eof(self) -> None:
-        if self.remaining:
-            raise ValueError(f"Malformed {self.label}: {self.remaining} trailing bytes")
-
-
-def _decode_usi_code(cursor: _BorshCursor) -> AnyGlobalContractIdentifier | None:
-    opt_tag = cursor.take_u8()
-    if opt_tag == 0:
-        return None
-    if opt_tag != 1:
-        raise ValueError(f"Malformed UniversalStateInit: invalid code option tag {opt_tag}")
-    code_tag = cursor.take_u8()
-    if code_tag == 0:
-        return GlobalContractIdentifier.CodeHash(code_hash=cursor.take(32))
-    if code_tag == 1:
-        acct_bytes = cursor.take(cursor.take_u32())
+    def from_borsh(cls, data: bytes) -> Self:
+        """Decode raw NEP-655 V1 Borsh bytes, enforcing nearcore v88+ canonicality."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"data must be bytes-like, got {type(data).__name__}")
+        raw = bytes(data)
         try:
-            acct = acct_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("Malformed UniversalStateInit: invalid UTF-8 in account_id") from exc
-        if acct.startswith("\ufeff") or not is_valid_account_id(acct):
-            raise ValueError(f"Malformed UniversalStateInit: invalid code account_id {acct!r}")
-        return GlobalContractIdentifier.AccountId(account_id=acct)
-    raise ValueError(
-        f"Malformed UniversalStateInit: invalid GlobalContractIdentifier tag {code_tag}"
-    )
-
-
-def _decode_usi_data(cursor: _BorshCursor, *, strict: bool) -> list[tuple[bytes, bytes]]:
-    count = cursor.take_u32()
-    # Every (Vec<u8>, Vec<u8>) entry consumes at least two u32 length prefixes (8 bytes).
-    if count > cursor.remaining // 8:
-        raise ValueError("Malformed UniversalStateInit: declared data count exceeds buffer size")
-    if strict:
-        entries: list[tuple[bytes, bytes]] = []
-        prev_key: bytes | None = None
-        for _ in range(count):
-            key = cursor.take(cursor.take_u32())
-            val = cursor.take(cursor.take_u32())
-            if prev_key is not None and key <= prev_key:
-                raise ValueError(
-                    "Non-canonical UniversalStateInit: data keys must be strictly ascending"
-                )
-            prev_key = key
-            entries.append((key, val))
-        return entries
-    # Lenient mode mirrors Rust's BTreeMap::from_iter: sort & collapse duplicates (last-write-wins).
-    collapsed: dict[bytes, bytes] = {}
-    for _ in range(count):
-        key = cursor.take(cursor.take_u32())
-        val = cursor.take(cursor.take_u32())
-        collapsed[key] = val
-    return list(collapsed.items())
-
-
-def _decode_usi_access_keys(cursor: _BorshCursor, *, strict: bool) -> list[AnyPublicKeyHandle]:
-    count = cursor.take_u32()
-    # Every PublicKeyHandle consumes at least 1 tag byte + 32 key bytes.
-    if count > cursor.remaining // 33:
-        raise ValueError(
-            "Malformed UniversalStateInit: declared access_keys count exceeds buffer size"
-        )
-    handles: list[AnyPublicKeyHandle] = []
-    prev_sort_key: tuple[int, bytes] | None = None
-    for _ in range(count):
-        tag = cursor.take_u8()
-        if tag == 0:
-            handle: AnyPublicKeyHandle = PublicKeyHandleWire.Ed25519(data=cursor.take(32))
-        elif tag == 1:
-            handle = PublicKeyHandleWire.Secp256k1(data=cursor.take(64))
-        elif tag == 3:
-            handle = PublicKeyHandleWire.MlDsa65Hash(data=cursor.take(32))
-        else:
-            raise ValueError(f"Malformed UniversalStateInit: invalid PublicKeyHandle tag {tag}")
-        sort_key = (tag, handle.data)
-        if strict and prev_sort_key is not None and sort_key <= prev_sort_key:
+            wire = _UsiWire.from_borsh(raw)
+            code = wire.code.code if isinstance(wire.code, _OptionalCode.Present) else None
+            usi = cls(code=code, data=list(dict(wire.data).items()), access_keys=wire.access_keys)
+        except (BorshDeserializationError, ValidationError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Malformed UniversalStateInit: {exc}") from exc
+        if usi.to_borsh() != raw:
             raise ValueError(
-                "Non-canonical UniversalStateInit: access_keys must be strictly ascending"
+                "Non-canonical UniversalStateInit: entries and keys must be strictly ascending"
             )
-        prev_sort_key = sort_key
-        handles.append(handle)
-    return handles
-
-
-def decode_universal_state_init(raw: bytes, *, strict: bool = True) -> UniversalStateInit:
-    """Decode raw NEP-655 V1 Borsh bytes into a :class:`UniversalStateInit`.
-
-    When ``strict=True`` (the default, matching nearcore v88+
-    ``CanonicalUniversalStateInit``), unsorted or duplicate ``data`` keys and
-    ``access_keys`` handles are rejected with :class:`ValueError`. Truncated
-    inputs, trailing bytes, unknown version tags, invalid UTF-8 / BOM account
-    IDs, and forbidden handle tag ``0x02`` are rejected in both modes.
-    """
-    if not isinstance(raw, (bytes, bytearray, memoryview)):
-        raise TypeError(f"raw must be bytes-like, got {type(raw).__name__}")
-    cursor = _BorshCursor(bytes(raw), "UniversalStateInit")
-    version = cursor.take_u8()
-    if version != 0:
-        raise ValueError(f"Malformed UniversalStateInit: unsupported version {version}")
-    code = _decode_usi_code(cursor)
-    data = _decode_usi_data(cursor, strict=strict)
-    access_keys = _decode_usi_access_keys(cursor, strict=strict)
-    cursor.ensure_eof()
-    return UniversalStateInit(code=code, data=data, access_keys=access_keys)
+        return usi
 
 
 # ---------------------------------------------------------------------------
@@ -670,10 +512,8 @@ class Action(BorshEnum):
         public_key: AnyPublicKey
         amount: Annotated[int, U128]
 
-    # Slot 14 (DelegateV2) was removed in nearcore protocol v87. Keep a
-    # non-underscored placeholder (pyborsh skips `_`-prefixed nested classes)
-    # and omit it from AnyAction and NonDelegateAction so slot 15 gets exact
-    # discriminant 0x0f while 0x0e is always rejected on decode.
+    # Slot 14 (DelegateV2) was removed in nearcore protocol v87; kept as a
+    # placeholder (see PublicKeyHandleWire) and omitted from AnyAction/NonDelegateAction.
     class DelegateV2Placeholder(Borsh, BaseModel):
         variant: Literal["DelegateV2Placeholder"] = "DelegateV2Placeholder"
 
@@ -794,6 +634,14 @@ class Nep413Payload(Borsh, BaseModel):
     callback_url: str | None
 
 
+class _EccWire(Borsh, BaseModel):
+    escape: Annotated[Literal[0xFF], U8] = 0xFF
+    version: Annotated[Literal[0], U8] = 0
+    contract_id: str
+    payload: bytes
+    state_init: bytes | None = None
+
+
 @dataclass(frozen=True, init=False)
 class ExternalCall:
     """NEP-667 unsigned external contract call (``__external_call``).
@@ -814,11 +662,12 @@ class ExternalCall:
     ) -> None:
         if not isinstance(contract_id, str):
             raise TypeError(f"contract_id must be str, got {type(contract_id).__name__}")
+        if not is_valid_account_id(contract_id):
+            raise InvalidAccountIdError(contract_id)
         if not isinstance(payload, (bytes, bytearray, memoryview)):
             raise TypeError(f"payload must be bytes-like, got {type(payload).__name__}")
-        raw_state_init: bytes | None
         if state_init is None:
-            raw_state_init = None
+            raw_state_init: bytes | None = None
         elif isinstance(state_init, UniversalStateInit):
             raw_state_init = state_init.to_borsh()
         elif isinstance(state_init, (bytes, bytearray, memoryview)):
@@ -833,19 +682,9 @@ class ExternalCall:
         object.__setattr__(self, "state_init", raw_state_init)
 
     def to_bytes(self) -> bytes:
-        contract_bytes = self.contract_id.encode("utf-8")
-        parts = [
-            b"\xff\x00",
-            len(contract_bytes).to_bytes(4, "little"),
-            contract_bytes,
-            len(self.payload).to_bytes(4, "little"),
-            self.payload,
-        ]
-        if self.state_init is None:
-            parts.append(b"\x00")
-        else:
-            parts.extend((b"\x01", len(self.state_init).to_bytes(4, "little"), self.state_init))
-        return b"".join(parts)
+        return _EccWire(
+            contract_id=self.contract_id, payload=self.payload, state_init=self.state_init
+        ).to_borsh()
 
     def to_base64(self) -> str:
         return base64.b64encode(self.to_bytes()).decode()
@@ -854,28 +693,11 @@ class ExternalCall:
     def from_bytes(cls, data: bytes) -> ExternalCall:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"data must be bytes-like, got {type(data).__name__}")
-        cursor = _BorshCursor(bytes(data), "ExternalCall")
-        escape = cursor.take_u8()
-        if escape != 0xFF:
-            raise ValueError(f"Malformed ExternalCall: expected 0xff escape byte, got {escape:#x}")
-        version = cursor.take_u8()
-        if version != 0x00:
-            raise ValueError(f"Malformed ExternalCall: unsupported version {version}")
-        contract_raw = cursor.take(cursor.take_u32())
         try:
-            contract_id = contract_raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("Malformed ExternalCall: invalid UTF-8 in contract_id") from exc
-        payload = cursor.take(cursor.take_u32())
-        opt_tag = cursor.take_u8()
-        if opt_tag == 0:
-            state_init: bytes | None = None
-        elif opt_tag == 1:
-            state_init = cursor.take(cursor.take_u32())
-        else:
-            raise ValueError(f"Malformed ExternalCall: invalid state_init option tag {opt_tag}")
-        cursor.ensure_eof()
-        return cls(contract_id=contract_id, payload=payload, state_init=state_init)
+            wire = _EccWire.from_borsh(bytes(data))
+        except (BorshDeserializationError, ValidationError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Malformed ExternalCall: {exc}") from exc
+        return cls(wire.contract_id, wire.payload, state_init=wire.state_init)
 
     @classmethod
     def from_base64(cls, text: str) -> ExternalCall:
@@ -890,8 +712,9 @@ class ExternalCall:
         return cls.from_bytes(raw)
 
     def _call_hash_bytes(self) -> bytes:
-        without_state_init = ExternalCall(self.contract_id, self.payload, state_init=None)
-        return hashlib.sha256(without_state_init.to_bytes()).digest()
+        return hashlib.sha256(
+            _EccWire(contract_id=self.contract_id, payload=self.payload, state_init=None).to_borsh()
+        ).digest()
 
     def call_hash(self) -> str:
         """Base58 SHA-256 of the external call excluding ``state_init``."""

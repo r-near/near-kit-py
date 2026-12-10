@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import re
 import time
 from typing import Any
 
@@ -47,15 +48,8 @@ _RETRYABLE_STATUS = frozenset({408, 429, 503})
 _RETRYABLE_CAUSES = frozenset(
     {"TIMEOUT_ERROR", "NO_SYNCED_BLOCKS", "NOT_SYNCED_YET", "INTERNAL_ERROR"}
 )
-_RETRYABLE_INVALID_TX: tuple[tuple[str, str, str], ...] = (
-    (
-        "ExternalCallChunkShareReached",
-        "EXTERNAL_CALL_CHUNK_SHARE_REACHED",
-        "External call chunk share reached",
-    ),
-    ("ShardCongested", "SHARD_CONGESTED", "Shard congested"),
-    ("ShardStuck", "SHARD_STUCK", "Shard stuck"),
-)
+_RETRYABLE_INVALID_TX = frozenset({"ExternalCallChunkShareReached", "ShardCongested", "ShardStuck"})
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<!^)(?=[A-Z])")
 
 _request_ids = itertools.count(1)
 
@@ -88,18 +82,12 @@ def classify_rpc_error(error: dict[str, Any], status_code: int | None = None) ->
     retryable = cause_name in _RETRYABLE_CAUSES or (
         status_code is not None and _is_retryable_status(status_code)
     )
-    detail = (
-        info.get("error")
-        if cause_name in ("INVALID_STATE_INIT", "EXTERNAL_CALL_REFUSED")
-        and info.get("error") is not None
-        else None
-    )
-    full_message = (
-        f"RPC error [{cause_name}]: {message}: {detail}"
-        if detail is not None
-        else f"RPC error [{cause_name}]: {message}"
-    )
-    rpc_error = RpcError(full_message, retryable=retryable, data=error)
+    if (
+        cause_name in ("INVALID_STATE_INIT", "EXTERNAL_CALL_REFUSED")
+        and (detail := info.get("error")) is not None
+    ):
+        message = f"{message}: {detail}"
+    rpc_error = RpcError(f"RPC error [{cause_name}]: {message}", retryable=retryable, data=error)
     rpc_error.code = cause_name
     return rpc_error
 
@@ -171,10 +159,10 @@ def _classify_invalid_tx(invalid_tx: dict[str, Any], error: dict[str, Any]) -> N
         return ContractNotFoundError(
             f"account {contract_info.get('contract_id', 'unknown')}", data=error
         )
-    for variant, code, label in _RETRYABLE_INVALID_TX:
+    for variant in _RETRYABLE_INVALID_TX:
         if variant in invalid_tx:
-            rpc_err = RpcError(f"{label}: {invalid_tx[variant]}", retryable=True, data=error)
-            rpc_err.code = code
+            rpc_err = RpcError(f"{variant}: {invalid_tx[variant]}", retryable=True, data=error)
+            rpc_err.code = _CAMEL_BOUNDARY_RE.sub("_", variant).upper()
             return rpc_err
     if (validation := invalid_tx.get("ActionsValidation")) is not None:
         rpc_err = RpcError(
@@ -334,9 +322,9 @@ class RpcTransport(_TransportBase):
         super().__init__(rpc_url, **kwargs)
         self._client = httpx.Client(timeout=self.timeout)
 
-    def call(self, method: str, params: Any) -> Any:
+    def call(self, method: str, params: Any, *, retry: bool = True) -> Any:
         last_error: Exception | None = None
-        for attempt in range(self.retries + 1):
+        for attempt in range(self.retries + 1 if retry else 1):
             if attempt:
                 time.sleep(self.retry_initial_delay * 2 ** (attempt - 1))
             try:
@@ -361,9 +349,9 @@ class AsyncRpcTransport(_TransportBase):
         super().__init__(rpc_url, **kwargs)
         self._client = httpx.AsyncClient(timeout=self.timeout)
 
-    async def call(self, method: str, params: Any) -> Any:
+    async def call(self, method: str, params: Any, *, retry: bool = True) -> Any:
         last_error: Exception | None = None
-        for attempt in range(self.retries + 1):
+        for attempt in range(self.retries + 1 if retry else 1):
             if attempt:
                 await asyncio.sleep(self.retry_initial_delay * 2 ** (attempt - 1))
             try:

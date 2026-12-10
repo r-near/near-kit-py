@@ -23,7 +23,6 @@ from .errors import (
     InvalidNonceError,
     RpcError,
     TransactionExpiredError,
-    UninitializedAccountError,
 )
 from .keys import PublicKey, Signer
 from .models import AccessKeyView, AccountView, ContractCode, KeyInfo, TransactionResult
@@ -315,17 +314,21 @@ class AsyncNear:
         guard = self._strict_lock(key) if strict_nonce and explicit_nonce is None else nullcontext()
         async with guard:
             for attempt in range(3):
+                boot_nonce = (
+                    await self._bootstrap_nonce(active.account_id) if can_bootstrap else None
+                )
                 if explicit_nonce is not None:
-                    tx_nonce, used_bootstrap = explicit_nonce, False
+                    tx_nonce = explicit_nonce
+                elif boot_nonce is not None:
+                    tx_nonce = boot_nonce
                 else:
-                    tx_nonce, used_bootstrap = await self._resolve_tx_nonce(
+                    tx_nonce = await self._resolve_tx_nonce(
                         active,
                         lane,
                         key,
                         attempt,
                         strict_nonce=strict_nonce,
                         strict_base=strict_base,
-                        can_bootstrap=can_bootstrap,
                     )
                 block = await self._transport.call("block", {"finality": "final"})
                 block_hash = _core.block_hash_of(block)
@@ -351,11 +354,7 @@ class AsyncNear:
                     if explicit_nonce is not None:
                         raise
                     last_error = exc
-                    if used_bootstrap:
-                        # Do not poison the cache: retry re-reads bootstrap_nonce or
-                        # switches to the access key if initialized meanwhile.
-                        strict_base = None
-                    else:
+                    if boot_nonce is None:
                         if exc.ak_nonce is not None:
                             self._nonces.sync_to(key, exc.ak_nonce)
                         # Strict mode resumes from the node-reported nonce, or re-fetches
@@ -365,7 +364,7 @@ class AsyncNear:
                 except TransactionExpiredError as exc:
                     last_error = exc
                     continue
-                if explicit_nonce is None:
+                if explicit_nonce is None and boot_nonce is None:
                     self._nonces.sync_to(key, tx_nonce)
                 if wait_until != "NONE":
                     raise_for_execution_failure(result)
@@ -375,17 +374,21 @@ class AsyncNear:
 
     async def send_external_call(
         self,
-        call: ExternalCall | bytes | str,
+        call: ExternalCall,
         *,
         wait_until: str = _core.DEFAULT_WAIT,
     ) -> TransactionResult:
-        """Submit an unsigned NEP-667 external contract call (no signer required)."""
+        """Submit an unsigned NEP-667 external contract call (no signer required).
+
+        Sent without transport retries because external calls carry no nonce:
+        re-POSTing after a timeout could execute the call a second time.
+        """
+        if not isinstance(call, ExternalCall):
+            raise TypeError(f"call must be an ExternalCall, got {type(call).__name__}")
         result = await self._transport.call(
             "send_tx",
-            {
-                "external_call_base64": _core.encode_external_call_base64(call),
-                "wait_until": wait_until,
-            },
+            {"external_call_base64": call.to_base64(), "wait_until": wait_until},
+            retry=False,
         )
         if wait_until != "NONE":
             raise_for_execution_failure(result)
@@ -598,30 +601,27 @@ class AsyncNear:
         *,
         strict_nonce: bool,
         strict_base: int | None,
-        can_bootstrap: bool,
-    ) -> tuple[int, bool]:
-        """Resolve ``(tx_nonce, used_bootstrap)`` for one send attempt."""
+    ) -> int:
+        """Resolve the next transaction nonce (strict or cached monotonic)."""
         if strict_nonce:
-            if strict_base is not None:
-                return strict_base + 1, False
-            try:
-                return await self._fetch_nonce(signer, lane, "optimistic") + 1, False
-            except (UninitializedAccountError, AccessKeyNotFoundError):
-                if can_bootstrap and (boot := await self._bootstrap_nonce(signer)) is not None:
-                    return boot, True
-                raise
-        if not attempt and self._nonces.has(key):
-            return self._nonces.reserve(key, None), False
-        try:
-            on_chain = await self._fetch_nonce(signer, lane, "optimistic")
-        except (UninitializedAccountError, AccessKeyNotFoundError):
-            if can_bootstrap and (boot := await self._bootstrap_nonce(signer)) is not None:
-                return boot, True
-            raise
-        return self._nonces.reserve(key, on_chain), False
+            base = (
+                strict_base
+                if strict_base is not None
+                else await self._fetch_nonce(signer, lane, "optimistic")
+            )
+            return base + 1
+        on_chain = (
+            await self._fetch_nonce(signer, lane, "optimistic")
+            if attempt or not self._nonces.has(key)
+            else None
+        )
+        return self._nonces.reserve(key, on_chain)
 
-    async def _bootstrap_nonce(self, signer: Signer) -> int | None:
-        acct = await self.account(signer.account_id)
+    async def _bootstrap_nonce(self, account_id: str) -> int | None:
+        try:
+            acct = await self.account(account_id)
+        except AccountNotFoundError:
+            return None
         if acct.state == "uninitialized" and acct.bootstrap_nonce is not None:
             return acct.bootstrap_nonce + 1
         return None

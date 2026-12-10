@@ -6,7 +6,6 @@ import base58
 import pytest
 
 from near import (
-    ExternalCall,
     MlDsa65KeyPair,
     UniversalStateInit,
     _core,
@@ -476,16 +475,3 @@ class TestNonceValidationAndBootstrapHelpers:
             # Malformed state_init bytes do not crash.
             bad_action = Action.UniversalStateInit(state_init=b"\xff", deposit=0)
             assert _core.is_universal_bootstrap(signer, ua_id, [bad_action]) is False
-
-    def test_encode_external_call_base64(self):
-        call = ExternalCall("ab", b"\x07")
-        b64_str = call.to_base64()
-        assert _core.encode_external_call_base64(call) == b64_str
-        assert _core.encode_external_call_base64(call.to_bytes()) == b64_str
-        assert _core.encode_external_call_base64(b64_str) == b64_str
-        with pytest.raises(ValueError, match="empty"):
-            _core.encode_external_call_base64("")
-        with pytest.raises(ValueError, match="base64"):
-            _core.encode_external_call_base64("!!!bad!!!")
-        with pytest.raises(TypeError, match="ExternalCall"):
-            _core.encode_external_call_base64(123)  # type: ignore[arg-type]

@@ -197,11 +197,9 @@ def test_top_level_215_exports():
         "UninitializedAccountError",
         "UniversalStateInit",
         "decode_signed_delegate",
-        "decode_universal_state_init",
         "derive_universal_account_id",
         "encode_signed_delegate",
         "is_universal_account_id",
-        "public_key_handle",
         "sign_delegate_action",
         "universal_state_init",
     ):
