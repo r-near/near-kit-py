@@ -82,7 +82,7 @@ from .tokens import FTMetadata, TokenAmount
 from .units import DEFAULT_GAS, MAX_GAS, ONE_YOCTO, ZERO, Amount, Gas
 from .wire import DeterministicAccountStateInit, ExternalCall, UniversalStateInit
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 
 # ---------------------------------------------------------------------------

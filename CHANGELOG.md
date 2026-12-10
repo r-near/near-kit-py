@@ -2,6 +2,45 @@
 
 <!-- version list -->
 
+## v1.4.0 (2026-12-10)
+
+### Chores
+
+- **cov**: Exclude typing @overload stubs and cover sync send_external_call NONE
+  ([#7](https://github.com/r-near/near-kit-py/pull/7),
+  [`fecdae4`](https://github.com/r-near/near-kit-py/commit/fecdae49f6996c8390bec96c5459d04321e566f9))
+
+### Features
+
+- Add nearcore 2.15 protocol support (NEP-655, NEP-667) and RPC/client hardening
+  ([#7](https://github.com/r-near/near-kit-py/pull/7),
+  [`fecdae4`](https://github.com/r-near/near-kit-py/commit/fecdae49f6996c8390bec96c5459d04321e566f9))
+
+- Add nearcore 2.15 protocol support and post-quantum parity
+  ([#7](https://github.com/r-near/near-kit-py/pull/7),
+  [`fecdae4`](https://github.com/r-near/near-kit-py/commit/fecdae49f6996c8390bec96c5459d04321e566f9))
+
+- **keys,nep413**: Add NEP-649 PQ derivation, PublicKey.handle, and ML-DSA-65 NEP-413
+  ([#7](https://github.com/r-near/near-kit-py/pull/7),
+  [`fecdae4`](https://github.com/r-near/near-kit-py/commit/fecdae49f6996c8390bec96c5459d04321e566f9))
+
+### Refactoring
+
+- Fix post-autopsy bugs and trim wire/client boilerplate
+  ([#7](https://github.com/r-near/near-kit-py/pull/7),
+  [`fecdae4`](https://github.com/r-near/near-kit-py/commit/fecdae49f6996c8390bec96c5459d04321e566f9))
+
+### Testing
+
+- Close remaining branch coverage gaps in 2.15 code paths
+  ([#7](https://github.com/r-near/near-kit-py/pull/7),
+  [`fecdae4`](https://github.com/r-near/near-kit-py/commit/fecdae49f6996c8390bec96c5459d04321e566f9))
+
+- **integration**: End-to-end nearcore 2.15.1 coverage for 0u accounts, PQ keys and external calls
+  ([#7](https://github.com/r-near/near-kit-py/pull/7),
+  [`fecdae4`](https://github.com/r-near/near-kit-py/commit/fecdae49f6996c8390bec96c5459d04321e566f9))
+
+
 ## v1.3.0 (2026-09-14)
 
 ### Bug Fixes
