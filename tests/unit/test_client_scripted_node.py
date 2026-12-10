@@ -633,6 +633,7 @@ class TestExternalCallsAndViewStateInit:
             res = client.send_external_call(call)
             assert res.transaction_hash == "eccTxId1"
             assert res.json_value() == "pong"
+            assert client.send_external_call(call, wait_until="NONE").transaction_hash == "eccTxId1"
             with pytest.raises(TypeError, match="ExternalCall"):
                 client.send_external_call(call.to_bytes())  # type: ignore[arg-type]
         assert seen[0] == (
