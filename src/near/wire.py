@@ -749,10 +749,7 @@ _SIG_WIRE_BY_TYPE = {
 
 
 def to_wire_public_key(public_key: PublicKey) -> AnyPublicKey:
-    wire_cls = _PK_WIRE_BY_TYPE.get(public_key.key_type)
-    if wire_cls is None:
-        raise InvalidKeyError(f"Unsupported key type: {public_key.key_type}")
-    return cast("AnyPublicKey", wire_cls(data=public_key.data))
+    return cast("AnyPublicKey", _PK_WIRE_BY_TYPE[public_key.key_type](data=public_key.data))
 
 
 def to_wire_signature(key_type: KeyType, data: bytes) -> AnySignature:

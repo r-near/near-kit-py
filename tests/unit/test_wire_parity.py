@@ -535,6 +535,18 @@ class TestExternalCall:
         with pytest.raises(InvalidAccountIdError):
             ExternalCall.from_bytes(bad_raw)
 
+    def test_rejects_invalid_types(self):
+        with pytest.raises(TypeError, match="contract_id"):
+            ExternalCall(123, b"")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="payload"):
+            ExternalCall("app.near", "str")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="state_init"):
+            ExternalCall("app.near", b"", state_init=123)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="bytes-like"):
+            ExternalCall.from_bytes("not-bytes")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="str"):
+            ExternalCall.from_base64(b"not-str")  # type: ignore[arg-type]
+
 
 # ---------------------------------------------------------------------------
 # Cross-language golden vectors, generated with near-kit-ts (src/core/schema.ts,

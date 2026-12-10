@@ -11,7 +11,7 @@ from typing import Any
 
 import base58
 
-from .errors import InvalidKeyError, RpcError, SignerRequiredError
+from .errors import RpcError, SignerRequiredError
 from .keys import KeyPairSigner, Signer, load_credentials, parse_key
 from .rpc import NETWORK_RPC_URLS
 from .state_init import derive_universal_account_id
@@ -256,10 +256,7 @@ def is_universal_bootstrap(signer: Signer, receiver_id: str, actions: Sequence[A
     """
     if signer.account_id != receiver_id:
         return False
-    try:
-        signer_handle = to_wire_public_key_handle(signer.public_key)
-    except (InvalidKeyError, TypeError):
-        return False
+    signer_handle = to_wire_public_key_handle(signer.public_key)
     for action in actions:
         if not isinstance(action, Action.UniversalStateInit):
             continue

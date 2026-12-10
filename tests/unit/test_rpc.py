@@ -505,6 +505,11 @@ class TestRaiseForExecutionFailure:
             raise_for_execution_failure(result)
         assert exc_info.value.panic == "DelegateActionExpired"
 
+    def test_format_variant_fallback(self):
+        from near.rpc import _format_variant
+
+        assert _format_variant({}) == "{}"
+
     def test_unclassifiable_failure_stringified(self):
         failure = {"InvalidTxError": "whatever"}
         result = _tx_result(

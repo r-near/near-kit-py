@@ -55,8 +55,8 @@ def _crockford_b32(digest: bytes) -> str:
         while nbits >= 5:
             nbits -= 5
             out.append(_CROCKFORD_ALPHABET[(acc >> nbits) & 0x1F])
-    if nbits:
-        out.append(_CROCKFORD_ALPHABET[(acc << (5 - nbits)) & 0x1F])
+    # 32 bytes = 256 bits = 51 * 5 + 1, so exactly 1 bit remains for the 52nd symbol.
+    out.append(_CROCKFORD_ALPHABET[(acc << 4) & 0x1F])
     return "".join(out)
 
 

@@ -171,6 +171,8 @@ class TestUniversalStateInitAction:
             universal_state_init(state_init=usi, account_id="p.near")
         with pytest.raises(ValueError, match="not both"):
             universal_state_init(state_init=usi, access_keys=[generate_key().public_key])
+        with pytest.raises(TypeError, match="UniversalStateInit or bytes"):
+            universal_state_init(state_init=123)  # type: ignore[arg-type]
 
     def test_bare_deposit_rejected(self):
         with pytest.raises(UnitParseError):

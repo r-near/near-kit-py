@@ -20,6 +20,7 @@ import pytest
 import near
 from near import (
     AccessKeyNotFoundError,
+    AccountNotFoundError,
     AsyncNear,
     ContractPanicError,
     ExternalCall,
@@ -499,6 +500,56 @@ class TestUniversalBootstrap:
             assert res.transaction_hash == "switched"
         assert [_sent_nonce(p) for m, p in seen if m == "send_tx"] == [101, 301]
 
+    async def test_bootstrap_on_nonexistent_account_raises_not_found(self, rpc_server):
+        signer, action = self._ua_signer()
+        not_found = {
+            "error": {
+                "name": "HANDLER_ERROR",
+                "cause": {
+                    "name": "UNKNOWN_ACCOUNT",
+                    "info": {"requested_account_id": signer.account_id},
+                },
+                "code": -32000,
+                "message": "Server error",
+            }
+        }
+        url, _ = rpc_server(lambda _m, _p: not_found)
+        with (
+            Near(rpc_url=url, signer=signer, retries=0) as client,
+            pytest.raises(AccountNotFoundError),
+        ):
+            client.send_transaction(signer.account_id, [action])
+        async with AsyncNear(rpc_url=url, signer=signer, retries=0) as aclient:
+            with pytest.raises(AccountNotFoundError):
+                await aclient.send_transaction(signer.account_id, [action])
+            # Also verify async already-initialized _bootstrap_nonce returns None.
+            assert await aclient._bootstrap_nonce(signer.account_id) is None
+
+    async def test_async_already_initialized_bootstrap_falls_through(self, rpc_server):
+        signer, action = self._ua_signer()
+
+        def reply(method: str, params: dict) -> dict:
+            if method == "block":
+                return BLOCK
+            if method == "query" and params["request_type"] == "view_account":
+                return {
+                    "result": {
+                        "amount": "1",
+                        "locked": "0",
+                        "code_hash": "1" * 32,
+                        "storage_usage": 0,
+                    }
+                }
+            if method == "query":
+                return _access_key(50)
+            return _sent("async_normal")
+
+        url, seen = rpc_server(reply)
+        async with AsyncNear(rpc_url=url, signer=signer, retries=0) as client:
+            res = await client.send_transaction(signer.account_id, [action])
+            assert res.transaction_hash == "async_normal"
+        assert [_sent_nonce(p) for m, p in seen if m == "send_tx"] == [51]
+
 
 class TestExplicitNonceAndExpiryRetry:
     def test_sync_explicit_nonce_bypasses_cache_and_does_not_retry_nonce(self, scripted_node):
@@ -527,6 +578,13 @@ class TestExplicitNonceAndExpiryRetry:
             assert res.transaction_hash == "ok"
         assert [_sent_nonce(p) for m, p in seen if m == "send_tx"] == [42, 42]
         assert [m for m, _ in seen].count("block") == 2
+
+    async def test_async_explicit_nonce_does_not_retry_invalid_nonce(self, scripted_node):
+        url, seen = scripted_node({"block": [BLOCK], "send_tx": [_invalid_nonce(50)]})
+        async with AsyncNear(rpc_url=url, signer=_signer(), retries=0) as client:
+            with pytest.raises(InvalidNonceError):
+                await client.send_transaction("bob.sandbox", [transfer("1 yocto")], nonce=12)
+        assert [_sent_nonce(p) for m, p in seen if m == "send_tx"] == [12]
 
     def test_sync_monotonic_retries_expired_transaction(self, scripted_node):
         block2 = {
@@ -575,6 +633,8 @@ class TestExternalCallsAndViewStateInit:
             res = client.send_external_call(call)
             assert res.transaction_hash == "eccTxId1"
             assert res.json_value() == "pong"
+            with pytest.raises(TypeError, match="ExternalCall"):
+                client.send_external_call(call.to_bytes())  # type: ignore[arg-type]
         assert seen[0] == (
             "send_tx",
             {"external_call_base64": call.to_base64(), "wait_until": "EXECUTED_OPTIMISTIC"},

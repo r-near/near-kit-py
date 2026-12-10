@@ -472,6 +472,19 @@ class TestNonceValidationAndBootstrapHelpers:
             # State init for a different key does not qualify.
             other_action = universal_state_init(access_keys=[generate_key()])
             assert _core.is_universal_bootstrap(signer, ua_id, [other_action]) is False
-            # Malformed state_init bytes do not crash.
-            bad_action = Action.UniversalStateInit(state_init=b"\xff", deposit=0)
-            assert _core.is_universal_bootstrap(signer, ua_id, [bad_action]) is False
+            # Malformed state_init bytes matching the signer ID do not crash.
+            bad_bytes = b"\xff"
+            bad_signer = KeyPairSigner(derive_universal_account_id(bad_bytes), kp)
+            bad_action = Action.UniversalStateInit(state_init=bad_bytes, deposit=0)
+            assert (
+                _core.is_universal_bootstrap(bad_signer, bad_signer.account_id, [bad_action])
+                is False
+            )
+            # Canonical state_init for this signer ID whose access_keys exclude the signer.
+            empty_raw = UniversalStateInit().to_borsh()
+            empty_signer = KeyPairSigner(derive_universal_account_id(empty_raw), kp)
+            empty_action = Action.UniversalStateInit(state_init=empty_raw, deposit=0)
+            assert (
+                _core.is_universal_bootstrap(empty_signer, empty_signer.account_id, [empty_action])
+                is False
+            )

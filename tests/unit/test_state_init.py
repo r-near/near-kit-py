@@ -290,6 +290,16 @@ class TestPublicKeyHandles:
         with pytest.raises(InvalidKeyError):
             to_wire_public_key_handle(bad)
 
+    def test_rejects_wrong_handle_and_state_init_types(self):
+        with pytest.raises(TypeError, match="Expected public key"):
+            to_wire_public_key_handle(123)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="access_keys"):
+            UniversalStateInit(access_keys="ed25519:abc")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="bytes-like"):
+            UniversalStateInit.from_borsh("not-bytes")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="target must be"):
+            derive_universal_account_id(123)  # type: ignore[arg-type]
+
 
 class TestUniversalAccountDerivation:
     def test_nearcore_key_only_vector(self):
